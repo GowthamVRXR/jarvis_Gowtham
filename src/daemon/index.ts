@@ -24,6 +24,7 @@ import { createApiRoutes, setCorsOrigin } from "./api-routes.ts";
 import { GoogleAuth } from "../integrations/google-auth.ts";
 import { ResearchQueue } from "./research-queue.ts";
 import { researchQueueTool, setResearchQueueRef } from "../actions/tools/research.ts";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { ChannelService } from "./channel-service.ts";
 import { BackgroundAgentService } from "./background-agent-service.ts";
 import { AuthorityEngine } from "../authority/engine.ts";
@@ -56,6 +57,7 @@ let commitmentExecutor: CommitmentExecutor | null = null;
 let bgAgent: BackgroundAgentService | null = null;
 let awarenessService: import('../awareness/service.ts').AwarenessService | null = null;
 let goalService: import('../goals/service.ts').GoalService | null = null;
+let whisperService: import('../comms/local-whisper.ts').LocalWhisperService | null = null;
 
 /**
  * Parse command line arguments
@@ -156,6 +158,12 @@ async function handleShutdown(signal: string): Promise<void> {
     if (goalService) {
       await goalService.stop();
       goalService = null;
+    }
+
+    // Stop local whisper server
+    if (whisperService) {
+      await whisperService.stop();
+      whisperService = null;
     }
 
     // Stop awareness service
@@ -264,6 +272,26 @@ export async function startDaemon(userConfig?: Partial<DaemonConfig>): Promise<v
     const { seedWebappTemplates } = await import('../vault/webapp-template-seeds.ts');
     seedWebappTemplates();
 
+    // 2a-bis. Antigravity autonomous-mode setup:
+    //   - publish projects_dir to env for project-tools.ts
+    //   - make sure the folder exists.
+    try {
+      const auto = (jarvisConfig as any).autonomous_mode;
+      const rawDir = (auto?.projects_dir as string | undefined)
+        ?? (jarvisConfig as any).sites?.projects_dir
+        ?? '~/.jarvis/projects';
+      const expanded = rawDir.startsWith('~')
+        ? path.join(require('node:os').homedir(), rawDir.slice(1))
+        : rawDir;
+      if (!require('node:fs').existsSync(expanded)) {
+        require('node:fs').mkdirSync(expanded, { recursive: true });
+      }
+      process.env.JARVIS_PROJECTS_DIR = expanded;
+      logWithTimestamp(`Autonomous mode: projects_dir = ${expanded}`);
+    } catch (err) {
+      console.warn('[Daemon] Could not initialize autonomous_mode projects_dir:', err);
+    }
+
     // 2b. Load LLM settings from DB + encrypted keychain, merge into config
     const { mergeLLMSettingsIntoConfig } = await import('./llm-settings.ts');
     mergeLLMSettingsIntoConfig(jarvisConfig);
@@ -358,8 +386,35 @@ export async function startDaemon(userConfig?: Partial<DaemonConfig>): Promise<v
       if (sttProvider) {
         wsService.setSTTProvider(sttProvider);
         console.log(`[Daemon] STT for voice input: ${jarvisConfig.stt.provider}`);
+
+        // Auto-start local whisper server if configured
+        if (jarvisConfig.stt.provider === 'local') {
+          const { LocalWhisperService } = await import('../comms/local-whisper.ts');
+          whisperService = new LocalWhisperService(config.dataDir);
+          if (whisperService.isInstalled()) {
+            await whisperService.start();
+          } else {
+            console.log("[Daemon] Local Whisper enabled but assets missing — download manually in dashboard");
+          }
+        }
       }
     }
+
+    // 8d-bis. Quick health probe on the external Whisper sidecar (Antigravity-style,
+    // usually http://127.0.0.1:8000/api/stt). Non-blocking: we fire-and-forget so
+    // startup isn't held up if the STT server is slow to answer.
+    //
+    // If no STT is configured we still probe the default port — dashboard voice
+    // input relies on the sidecar even when no STTConfig entry is present.
+    (async () => {
+      try {
+        const configuredEndpoint = jarvisConfig.stt?.local?.endpoint;
+        const { runWhisperHealthCheck } = await import('../comms/whisper-health.ts');
+        await runWhisperHealthCheck(configuredEndpoint, 1500);
+      } catch (err) {
+        console.warn('[Whisper] Health probe itself failed:', err instanceof Error ? err.message : err);
+      }
+    })();
 
     // 8e. Wire Authority & Autonomy Engine
     const authorityConfig = jarvisConfig.authority ?? { default_level: 3 };
@@ -476,6 +531,7 @@ export async function startDaemon(userConfig?: Partial<DaemonConfig>): Promise<v
       awarenessService: null as any,
       goalService: undefined,
       sidecarManager,
+      whisperService,
     };
     setCorsOrigin(jarvisConfig.daemon.port);
     const apiRoutes = createApiRoutes(apiContext);

@@ -52,3 +52,8 @@ sidecar/desktop-bridge/bin/
 sidecar/desktop-bridge/obj/
 
 eng.traineddata
+.venv/
+venv/
+**/venv/
+**/__pycache__/
+*.pyc

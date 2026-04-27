@@ -153,7 +153,41 @@ export function getMessages(
 }
 
 /**
- * Get the most recent conversation for a channel, with its messages.
+ * Get a single conversation by id.
+ */
+export function getConversation(id: string): Conversation | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as ConversationRow | null;
+  return row ? parseConversation(row) : null;
+}
+
+/**
+ * Update conversation metadata (merges patch into existing metadata).
+ * Common patches: { title, project_dir }.
+ * Returns the updated conversation.
+ */
+export function updateConversationMetadata(
+  id: string,
+  patch: Record<string, unknown>,
+): Conversation | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as ConversationRow | null;
+  if (!row) return null;
+
+  const existing = row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : {};
+  const merged = { ...existing, ...patch };
+
+  // Drop keys whose value is explicitly null so the patch can clear fields.
+  for (const k of Object.keys(merged)) {
+    if (merged[k] === null) delete merged[k];
+  }
+
+  db.prepare('UPDATE conversations SET metadata = ? WHERE id = ?').run(JSON.stringify(merged), id);
+  return { ...parseConversation(row), metadata: merged };
+}
+
+/**
+ * Get the most recent conversation for a channel, with a continuous history of messages.
  */
 export function getRecentConversation(channel: string): {
   conversation: Conversation;
@@ -167,7 +201,16 @@ export function getRecentConversation(channel: string): {
   if (!row) return null;
 
   const conversation = parseConversation(row);
-  const messages = getMessages(conversation.id);
+  const messageRows = db.prepare(`
+    SELECT cm.* 
+    FROM conversation_messages cm
+    JOIN conversations c ON cm.conversation_id = c.id
+    WHERE c.channel = ?
+    ORDER BY cm.created_at DESC
+    LIMIT 100
+  `).all(channel) as MessageRow[];
+
+  const messages = messageRows.map(parseMessage).reverse();
 
   return { conversation, messages };
 }

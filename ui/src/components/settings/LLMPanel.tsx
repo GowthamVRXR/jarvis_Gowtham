@@ -5,10 +5,11 @@ type LLMConfig = {
   primary: string;
   fallback: string[];
   anthropic: { model: string; has_api_key: boolean } | null;
-  openai: { model: string; has_api_key: boolean } | null;
+  openai: { model: string; has_api_key: boolean; base_url?: string } | null;
   groq: { model: string; has_api_key: boolean } | null;
   gemini: { model: string; has_api_key: boolean } | null;
   ollama: { base_url: string; model: string } | null;
+  lmstudio: { base_url: string; model: string } | null;
   openrouter: { model: string; has_api_key: boolean } | null;
 };
 
@@ -62,6 +63,12 @@ const OLLAMA_MODELS = [
   "phi3",
 ];
 
+const LMSTUDIO_MODELS = [
+  "models/lm-studio",
+  "meta-llama-3.1-8b-instruct",
+  "mistral-7b-instruct-v0.3",
+];
+
 const OPENROUTER_MODELS = [
   "anthropic/claude-sonnet-4",
   "anthropic/claude-opus-4",
@@ -75,7 +82,7 @@ const OPENROUTER_MODELS = [
   "mistralai/mistral-large",
 ];
 
-const PROVIDERS = ["anthropic", "openai", "groq", "gemini", "ollama", "openrouter"] as const;
+const PROVIDERS = ["anthropic", "openai", "groq", "gemini", "ollama", "lmstudio", "openrouter"] as const;
 
 const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
@@ -83,6 +90,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   groq: "Groq",
   gemini: "Gemini",
   ollama: "Ollama",
+  lmstudio: "LM Studio",
   openrouter: "OpenRouter",
 };
 
@@ -100,6 +108,7 @@ export function LLMPanel() {
 
   // OpenAI
   const [openaiKey, setOpenaiKey] = useState("");
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState("");
   const [openaiModel, setOpenaiModel] = useState("gpt-5.4");
   const [openaiCustomModel, setOpenaiCustomModel] = useState("");
 
@@ -117,6 +126,11 @@ export function LLMPanel() {
   const [ollamaBaseUrl, setOllamaBaseUrl] = useState("http://localhost:11434");
   const [ollamaModel, setOllamaModel] = useState("llama3");
   const [ollamaCustomModel, setOllamaCustomModel] = useState("");
+
+  // LM Studio
+  const [lmstudioBaseUrl, setLmstudioBaseUrl] = useState("http://localhost:1234/v1");
+  const [lmstudioModel, setLmstudioModel] = useState("models/lm-studio");
+  const [lmstudioCustomModel, setLmstudioCustomModel] = useState("");
 
   // OpenRouter
   const [openrouterKey, setOpenrouterKey] = useState("");
@@ -147,6 +161,7 @@ export function LLMPanel() {
       }
     }
     if (config.openai) {
+      setOpenaiBaseUrl(config.openai.base_url ?? "");
       const m = config.openai.model;
       if (OPENAI_MODELS.includes(m)) {
         setOpenaiModel(m);
@@ -187,6 +202,17 @@ export function LLMPanel() {
         setOllamaCustomModel(m);
       }
     }
+    if (config.lmstudio) {
+      setLmstudioBaseUrl(config.lmstudio.base_url);
+      const m = config.lmstudio.model;
+      if (LMSTUDIO_MODELS.includes(m)) {
+        setLmstudioModel(m);
+        setLmstudioCustomModel("");
+      } else {
+        setLmstudioModel("custom");
+        setLmstudioCustomModel(m);
+      }
+    }
     if (config.openrouter) {
       const m = config.openrouter.model;
       if (OPENROUTER_MODELS.includes(m)) {
@@ -215,6 +241,7 @@ export function LLMPanel() {
         },
         openai: {
           model: resolveModel(openaiModel, openaiCustomModel),
+          base_url: openaiBaseUrl || undefined,
           ...(openaiKey ? { api_key: openaiKey } : {}),
         },
         groq: {
@@ -228,6 +255,10 @@ export function LLMPanel() {
         ollama: {
           base_url: ollamaBaseUrl,
           model: resolveModel(ollamaModel, ollamaCustomModel),
+        },
+        lmstudio: {
+          base_url: lmstudioBaseUrl,
+          model: resolveModel(lmstudioModel, lmstudioCustomModel),
         },
         openrouter: {
           model: resolveModel(openrouterModel, openrouterCustomModel),
@@ -264,6 +295,7 @@ export function LLMPanel() {
       } else if (provider === "openai") {
         body.api_key = openaiKey || undefined;
         body.model = resolveModel(openaiModel, openaiCustomModel);
+        body.base_url = openaiBaseUrl || undefined;
       } else if (provider === "groq") {
         body.api_key = groqKey || undefined;
         body.model = resolveModel(groqModel, groqCustomModel);
@@ -273,6 +305,9 @@ export function LLMPanel() {
       } else if (provider === "ollama") {
         body.base_url = ollamaBaseUrl;
         body.model = resolveModel(ollamaModel, ollamaCustomModel);
+      } else if (provider === "lmstudio") {
+        body.base_url = lmstudioBaseUrl;
+        body.model = resolveModel(lmstudioModel, lmstudioCustomModel);
       } else if (provider === "openrouter") {
         body.api_key = openrouterKey || undefined;
         body.model = resolveModel(openrouterModel, openrouterCustomModel);
@@ -381,6 +416,8 @@ export function LLMPanel() {
           onFallbackToggle={() => toggleFallback("openai")}
           expanded={!!expanded.openai}
           onToggleExpand={() => setExpanded((s) => ({ ...s, openai: !s.openai }))}
+          baseUrl={openaiBaseUrl}
+          onBaseUrlChange={setOpenaiBaseUrl}
         />
 
         <ProviderSection
@@ -426,6 +463,30 @@ export function LLMPanel() {
           hideApiKey
           baseUrl={ollamaBaseUrl}
           onBaseUrlChange={setOllamaBaseUrl}
+        />
+
+        <ProviderSection
+          name="LM Studio"
+          provider="lmstudio"
+          isPrimary={primary === "lmstudio"}
+          hasKey={!!config.lmstudio}
+          apiKey=""
+          onApiKeyChange={() => {}}
+          model={lmstudioModel}
+          customModel={lmstudioCustomModel}
+          onModelChange={setLmstudioModel}
+          onCustomModelChange={setLmstudioCustomModel}
+          models={LMSTUDIO_MODELS}
+          testing={testing === "lmstudio"}
+          testResult={testResult.lmstudio}
+          onTest={() => handleTest("lmstudio")}
+          isFallback={fallback.includes("lmstudio")}
+          onFallbackToggle={() => toggleFallback("lmstudio")}
+          expanded={!!expanded.lmstudio}
+          onToggleExpand={() => setExpanded((s) => ({ ...s, lmstudio: !s.lmstudio }))}
+          hideApiKey
+          baseUrl={lmstudioBaseUrl}
+          onBaseUrlChange={setLmstudioBaseUrl}
         />
 
         <ProviderSection

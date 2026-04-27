@@ -30,9 +30,11 @@ import { contentPipelineTool } from '../actions/tools/content.ts';
 import { commitmentsTool } from '../actions/tools/commitments.ts';
 import { researchQueueTool } from '../actions/tools/research.ts';
 import { documentTool } from '../actions/tools/documents.ts';
+import { PROJECT_TOOLS, setPlanExecutorDeps } from '../actions/tools/project-tools.ts';
 import { AgentTaskManager } from '../agents/task-manager.ts';
 import { discoverSpecialists, formatSpecialistList } from '../agents/role-discovery.ts';
 import { buildSystemPrompt, type PromptContext } from '../roles/prompt-builder.ts';
+import { applyRoleLevelOverride, applyRoleLevelOverridesToMap } from '../roles/utils.ts';
 import type { ProgressCallback } from '../agents/sub-agent-runner.ts';
 import {
   getPersonality,
@@ -126,6 +128,39 @@ export class AgentService implements Service, IAgentService {
     return new Map(this.specialists);
   }
 
+  /**
+   * Get the active (primary) role currently loaded.
+   */
+  getActiveRole(): RoleDefinition | null {
+    return this.role;
+  }
+
+  /**
+   * Update a role's authority_level live (no daemon restart).
+   * Matches by id against the active role and the specialist map.
+   * Returns the new level on success, or null if no role matched.
+   * Caller is responsible for persisting the change to config.yaml.
+   */
+  setRoleAuthorityLevel(roleId: string, level: number): number | null {
+    const clamped = Math.max(1, Math.min(10, Math.round(level)));
+    let matched = false;
+
+    if (this.role && this.role.id === roleId) {
+      this.role = { ...this.role, authority_level: clamped };
+      matched = true;
+    }
+
+    const existing = this.specialists.get(roleId);
+    if (existing) {
+      this.specialists.set(roleId, { ...existing, authority_level: clamped });
+      matched = true;
+    }
+
+    if (!matched) return null;
+    console.log(`[AgentService] Authority of '${roleId}' updated to ${clamped} (live)`);
+    return clamped;
+  }
+
   async start(): Promise<void> {
     this._status = 'starting';
 
@@ -136,11 +171,20 @@ export class AgentService implements Service, IAgentService {
       // 2. Load role YAML
       this.role = this.loadActiveRole();
 
+      // 2a. Apply per-role authority override (config.yaml: authority.role_levels.<id>)
+      const roleOverrides = this.config.authority?.role_levels;
+      if (this.role) {
+        this.role = applyRoleLevelOverride(this.role, roleOverrides);
+      }
+
       // 3. Wire LLM manager to orchestrator
       this.orchestrator.setLLMManager(this.llmManager);
 
       // 4. Discover specialist roles
-      this.specialists = discoverSpecialists('roles/specialists');
+      let discovered = discoverSpecialists('roles/specialists');
+      // 4a. Apply per-role authority overrides to each specialist
+      discovered = applyRoleLevelOverridesToMap(discovered, roleOverrides);
+      this.specialists = discovered;
       if (this.specialists.size > 0) {
         this.specialistListText = formatSpecialistList(this.specialists);
         console.log(`[AgentService] Discovered ${this.specialists.size} specialists: ${Array.from(this.specialists.keys()).join(', ')}`);
@@ -163,6 +207,17 @@ export class AgentService implements Service, IAgentService {
 
       // Register document tool (vault-stored documents)
       toolRegistry.register(documentTool);
+
+      // Register Antigravity-style project tools: git_clone, read_repo, install_dependencies,
+      // run_project, run_project_logs, stop_project, detect_project_type, create_plan.
+      for (const tool of PROJECT_TOOLS) {
+        try {
+          toolRegistry.register(tool);
+        } catch (err) {
+          console.warn(`[AgentService] Failed to register project tool '${tool.name}':`, err);
+        }
+      }
+      console.log(`[AgentService] Registered ${PROJECT_TOOLS.length} project tools (Antigravity mode)`);
 
       // Register delegate_task tool if specialists are available
       if (this.specialists.size > 0) {
@@ -204,6 +259,13 @@ export class AgentService implements Service, IAgentService {
       }
 
       this.orchestrator.setToolRegistry(toolRegistry);
+
+      // Wire the plan executor so execute_plan can dispatch steps through the live registry.
+      // Max step count is taken from autonomous_mode config (default 25).
+      const maxStepsPerPlan = this.config.autonomous_mode?.max_steps_per_plan ?? 25;
+      setPlanExecutorDeps({ toolRegistry, maxStepsPerPlan });
+      console.log(`[AgentService] Plan executor wired (max_steps_per_plan=${maxStepsPerPlan})`);
+
       console.log(`[AgentService] Registered ${toolRegistry.count()} tools total`);
 
       // 6. Create primary agent
@@ -243,7 +305,7 @@ export class AgentService implements Service, IAgentService {
   /**
    * Stream a message through the agent. Returns a stream and an onComplete callback.
    */
-  streamMessage(text: string, channel: string = 'websocket', siteContext?: string): {
+  streamMessage(text: string, channel: string = 'websocket', siteContext?: string, conversationId?: string): {
     stream: AsyncIterable<LLMStreamEvent>;
     onComplete: (fullText: string) => Promise<void>;
   } {
@@ -252,7 +314,7 @@ export class AgentService implements Service, IAgentService {
       systemPrompt += '\n\n' + siteContext;
     }
 
-    const stream = this.orchestrator.streamMessage(systemPrompt, text);
+    const stream = this.orchestrator.streamMessage(systemPrompt, text, conversationId);
 
     const onComplete = async (fullText: string): Promise<void> => {
       // Note: orchestrator already adds assistant response to history
@@ -273,10 +335,10 @@ export class AgentService implements Service, IAgentService {
   /**
    * Non-streaming message handler. Returns full response string.
    */
-  async handleMessage(text: string, channel: string = 'websocket'): Promise<string> {
+  async handleMessage(text: string, channel: string = 'websocket', conversationId?: string): Promise<string> {
     const systemPrompt = this.buildFullSystemPrompt(channel, text);
 
-    const response = await this.orchestrator.processMessage(systemPrompt, text);
+    const response = await this.orchestrator.processMessage(systemPrompt, text, conversationId);
 
     // Run extraction and learning in parallel (non-blocking but tracked)
     Promise.allSettled([
@@ -344,7 +406,8 @@ export class AgentService implements Service, IAgentService {
     if (llm.openai?.api_key) {
       const provider = new OpenAIProvider(
         llm.openai.api_key,
-        llm.openai.model
+        llm.openai.model,
+        llm.openai.base_url
       );
       this.llmManager.registerProvider(provider);
       hasProvider = true;
@@ -395,6 +458,16 @@ export class AgentService implements Service, IAgentService {
       console.log('[AgentService] Registered Ollama provider');
     }
 
+    if (llm.lmstudio) {
+      const provider = new OpenAIProvider(
+        'lm-studio',
+        llm.lmstudio.model,
+        llm.lmstudio.base_url
+      );
+      this.llmManager.registerProvider(provider);
+      hasProvider = true;
+    }
+
     if (!hasProvider) {
       console.warn('[AgentService] No LLM providers configured. Responses will be placeholders.');
     }
@@ -432,19 +505,29 @@ export class AgentService implements Service, IAgentService {
       `roles/${roleName}.yml`,
     ];
 
+    const attemptErrors: string[] = [];
     for (const rolePath of paths) {
       try {
         const role = loadRole(rolePath);
         console.log(`[AgentService] Loaded role '${role.name}' from ${rolePath}`);
         return role;
-      } catch {
-        // Try next path
+      } catch (err) {
+        // Track the reason so we can surface it in the final error if no path works.
+        const reason = err instanceof Error ? err.message : String(err);
+        // Silent for "file not found" (expected during path search); loud for everything else.
+        if (!/ENOENT|no such file/i.test(reason)) {
+          attemptErrors.push(`${rolePath}: ${reason}`);
+          console.warn(`[AgentService] Role candidate ${rolePath} failed to load: ${reason}`);
+        }
       }
     }
 
     // Fatal — cannot start without a role
+    const suffix = attemptErrors.length > 0
+      ? `\n  Validation/parse errors encountered:\n    - ${attemptErrors.join('\n    - ')}`
+      : '';
     throw new Error(
-      `[AgentService] Could not load role '${roleName}'. Searched: ${paths.join(', ')}`
+      `[AgentService] Could not load role '${roleName}'. Searched: ${paths.join(', ')}.${suffix}`
     );
   }
 

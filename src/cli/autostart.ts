@@ -80,6 +80,111 @@ function canUseSystemdUserService(): boolean {
   }
 }
 
+// ── Windows (win32) ──────────────────────────────────────────────────
+
+const WINDOWS_STARTUP_DIR = join(homedir(), 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+const WINDOWS_VBS_LAUNCHER = join(homedir(), '.jarvis', 'jarvis-launcher.vbs');
+const WINDOWS_SHORTCUT = join(WINDOWS_STARTUP_DIR, 'JARVIS.lnk');
+
+function generateWindowsVbs(): string {
+  const bunPath = getBunPath();
+  const jarvisPath = getJarvisPath();
+
+  // Run hidden (0) and don't wait (False)
+  return `Set WshShell = CreateObject("WScript.Shell")
+WshShell.Run "cmd /c ""${bunPath}"" ""${jarvisPath}"" start --foreground", 0, False
+`;
+}
+
+async function installWindowsAutostart(): Promise<boolean> {
+  try {
+    const dotJarvis = join(homedir(), '.jarvis');
+    if (!existsSync(dotJarvis)) {
+      mkdirSync(dotJarvis, { recursive: true });
+    }
+
+    writeFileSync(WINDOWS_VBS_LAUNCHER, generateWindowsVbs(), 'utf16le');
+
+    // Create a shortcut in the Startup folder that points to the VBS launcher
+    // We use a temporary PowerShell script to create the .lnk file.
+    // We escape backslashes for PowerShell strings.
+    const escapedShortcut = WINDOWS_SHORTCUT.replace(/\\/g, '\\\\');
+    const escapedLauncher = WINDOWS_VBS_LAUNCHER.replace(/\\/g, '\\\\');
+    const escapedWorkDir = join(import.meta.dir, '../..').replace(/\\/g, '\\\\');
+
+    const psScript = `
+$WshShell = New-Object -ComObject WScript.Shell
+$Shortcut = $WshShell.CreateShortcut("${escapedShortcut}")
+$Shortcut.TargetPath = "wscript.exe"
+$Shortcut.Arguments = "\\"${escapedLauncher}\\""
+$Shortcut.Description = "J.A.R.V.I.S. Background Launcher"
+$Shortcut.WorkingDirectory = "${escapedWorkDir}"
+$Shortcut.Save()
+`;
+    const setup = Bun.spawnSync(['powershell', '-NoProfile', '-Command', psScript]);
+    if (setup.exitCode !== 0) {
+      const err = setup.stderr?.toString() || 'Unknown PowerShell error';
+      printErr(`Failed to create Windows startup shortcut: ${err}`);
+      return false;
+    }
+
+    printOk(`Installed Windows launcher: ${WINDOWS_VBS_LAUNCHER}`);
+    printOk(`Added to Startup folder: ${WINDOWS_SHORTCUT}`);
+    return true;
+  } catch (err) {
+    printErr(`Failed to install Windows autostart: ${err}`);
+    return false;
+  }
+}
+
+async function startWindowsService(): Promise<boolean> {
+  try {
+    // Just run the VBS launcher
+    const start = spawn('wscript.exe', [WINDOWS_VBS_LAUNCHER], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    start.unref();
+
+    printOk('JARVIS background service started.');
+    return true;
+  } catch (err) {
+    printErr(`Failed to start Windows background service: ${err}`);
+    return false;
+  }
+}
+
+function scheduleWindowsRestart(): boolean {
+  // Restart on Windows: kill existing bun processes and run the launcher
+  // Note: This is aggressive but works for a single-user daemon.
+  const command = `sleep 2; taskkill /F /IM bun.exe /T; wscript.exe "${WINDOWS_VBS_LAUNCHER}"`;
+  try {
+    spawn('cmd', ['/c', command], {
+      detached: true,
+      stdio: 'ignore',
+    }).unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function uninstallWindowsAutostart(): Promise<boolean> {
+  try {
+    if (existsSync(WINDOWS_SHORTCUT)) unlinkSync(WINDOWS_SHORTCUT);
+    if (existsSync(WINDOWS_VBS_LAUNCHER)) unlinkSync(WINDOWS_VBS_LAUNCHER);
+    printOk('Uninstalled Windows autostart.');
+    return true;
+  } catch (err) {
+    printErr(`Failed to uninstall Windows autostart: ${err}`);
+    return false;
+  }
+}
+
+function isWindowsAutostartInstalled(): boolean {
+  return existsSync(WINDOWS_SHORTCUT);
+}
+
 // ── systemd (Linux) ──────────────────────────────────────────────────
 
 const SYSTEMD_DIR = join(homedir(), '.config', 'systemd', 'user');
@@ -348,6 +453,9 @@ export async function installAutostart(): Promise<boolean> {
   if (process.platform === 'darwin') {
     return installLaunchd();
   }
+  if (process.platform === 'win32') {
+    return installWindowsAutostart();
+  }
   return installSystemd();
 }
 
@@ -357,6 +465,9 @@ export async function installAutostart(): Promise<boolean> {
 export async function startAutostartService(): Promise<boolean> {
   if (process.platform === 'darwin') {
     return startLaunchdService();
+  }
+  if (process.platform === 'win32') {
+    return startWindowsService();
   }
   return startSystemdService();
 }
@@ -372,6 +483,9 @@ export function scheduleAutostartRestart(): boolean {
   if (process.platform === 'linux') {
     return scheduleSystemdRestart();
   }
+  if (process.platform === 'win32') {
+    return scheduleWindowsRestart();
+  }
   return false;
 }
 
@@ -381,6 +495,9 @@ export function scheduleAutostartRestart(): boolean {
 export async function uninstallAutostart(): Promise<boolean> {
   if (process.platform === 'darwin') {
     return uninstallLaunchd();
+  }
+  if (process.platform === 'win32') {
+    return uninstallWindowsAutostart();
   }
   return uninstallSystemd();
 }
@@ -392,6 +509,9 @@ export function isAutostartInstalled(): boolean {
   if (process.platform === 'darwin') {
     return isLaunchdInstalled();
   }
+  if (process.platform === 'win32') {
+    return isWindowsAutostartInstalled();
+  }
   return isSystemdInstalled();
 }
 
@@ -400,7 +520,7 @@ export function isAutostartInstalled(): boolean {
  * Linux and WSL2 require a reachable user systemd instance.
  */
 export function isAutostartSupported(): boolean {
-  if (process.platform === 'darwin') {
+  if (process.platform === 'darwin' || process.platform === 'win32') {
     return true;
   }
   return canUseSystemdUserService();
@@ -412,6 +532,9 @@ export function isAutostartSupported(): boolean {
 export function getAutostartName(): string {
   if (process.platform === 'darwin') {
     return 'launchd (User Agent)';
+  }
+  if (process.platform === 'win32') {
+    return 'Windows Startup (VBS Launcher)';
   }
   return 'systemd (User Service)';
 }

@@ -14,7 +14,12 @@ export type WSMessage = {
       | 'tts_start' | 'tts_end' | 'voice_start' | 'voice_end'
       | 'workflow_event'
       | 'goal_event'
-      | 'site_event';
+      | 'site_event'
+      // Workspace terminal subprotocol (see TerminalService).
+      // Inbound (client → server): terminal_start, terminal_input, terminal_stop
+      // Outbound (server → client): terminal_started, terminal_out, terminal_exit, terminal_error
+      | 'terminal_start' | 'terminal_input' | 'terminal_stop'
+      | 'terminal_started' | 'terminal_out' | 'terminal_exit' | 'terminal_error';
   payload: unknown;
   id?: string;
   priority?: 'urgent' | 'normal' | 'low';

@@ -281,6 +281,46 @@ export class ElevenLabsTTSProvider implements TTSProvider {
 }
 
 /**
+ * Local TTS Provider — connects to a generic HTTP endpoint supporting multipart/form text POST.
+ * Specifically configured for our FastAPI wrapper or generic text-to-speech servers.
+ */
+export class LocalTTSProvider implements TTSProvider {
+  private endpoint: string;
+
+  constructor(endpoint: string = 'http://localhost:8000/api/tts') {
+    this.endpoint = endpoint;
+  }
+
+  async synthesize(text: string): Promise<Buffer> {
+    const formData = new URLSearchParams();
+    formData.append('text', text);
+
+    const response = await fetch(this.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: formData.toString()
+    });
+
+    if (!response.ok) {
+      const err = await response.text();
+      throw new Error(`Local TTS error (${response.status}): ${err}`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    return Buffer.from(arrayBuffer);
+  }
+
+  async *synthesizeStream(text: string): AsyncIterable<Buffer> {
+    const audio = await this.synthesize(text);
+    if (audio.length > 0) {
+      yield audio;
+    }
+  }
+}
+
+/**
  * Fetch available voices from ElevenLabs API.
  */
 export async function listElevenLabsVoices(apiKey: string): Promise<{
@@ -315,6 +355,8 @@ export function createTTSProvider(config: TTSConfig): TTSProvider | null {
   if (config.provider === 'elevenlabs') {
     if (!config.elevenlabs?.api_key) return null;
     return new ElevenLabsTTSProvider(config.elevenlabs);
+  } else if (config.provider === 'local') {
+    return new LocalTTSProvider(config.local?.endpoint);
   }
 
   // Default: Edge TTS

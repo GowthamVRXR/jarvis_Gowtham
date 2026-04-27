@@ -93,7 +93,11 @@ export async function runDoctor(): Promise<void> {
       if (primary === 'anthropic' && config.llm?.anthropic?.api_key) {
         manager.registerProvider(new AnthropicProvider(config.llm.anthropic.api_key, config.llm.anthropic.model));
       } else if (primary === 'openai' && config.llm?.openai?.api_key) {
-        manager.registerProvider(new OpenAIProvider(config.llm.openai.api_key, config.llm.openai.model));
+        manager.registerProvider(new OpenAIProvider(
+          config.llm.openai.api_key,
+          config.llm.openai.model,
+          config.llm.openai.base_url
+        ));
       } else if (primary === 'groq' && config.llm?.groq?.api_key) {
         manager.registerProvider(new GroqProvider(config.llm.groq.api_key, config.llm.groq.model));
       } else if (primary === 'gemini' && config.llm?.gemini?.api_key) {
@@ -102,6 +106,12 @@ export async function runDoctor(): Promise<void> {
         manager.registerProvider(new OpenRouterProvider(config.llm.openrouter.api_key, config.llm.openrouter.model));
       } else if (primary === 'ollama') {
         manager.registerProvider(new OllamaProvider(config.llm.ollama?.base_url, config.llm.ollama?.model));
+      } else if (primary === 'lmstudio') {
+        manager.registerProvider(new OpenAIProvider(
+          'lm-studio',
+          config.llm.lmstudio?.model,
+          config.llm.lmstudio?.base_url
+        ));
       }
 
       manager.setPrimary(primary);

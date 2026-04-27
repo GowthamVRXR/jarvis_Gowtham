@@ -42,6 +42,16 @@ export function initDatabase(dbPath: string = ":memory:"): Database {
     // Close existing connection if any
     closeDb();
 
+    // Ensure parent directory exists
+    if (dbPath !== ":memory:") {
+      const { dirname } = require("node:path");
+      const { mkdirSync, existsSync } = require("node:fs");
+      const dir = dirname(dbPath);
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
+    }
+
     // Create new database connection
     dbInstance = new Database(dbPath, { create: true });
 

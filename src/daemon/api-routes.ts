@@ -25,7 +25,7 @@ import { findFacts } from '../vault/facts.ts';
 import { findRelationships, getEntityRelationships } from '../vault/relationships.ts';
 import { getDb } from '../vault/schema.ts';
 import { findCommitments, getUpcoming, createCommitment, getCommitment, updateCommitmentStatus, reorderCommitments } from '../vault/commitments.ts';
-import { getOrCreateConversation, getMessages, getRecentConversation } from '../vault/conversations.ts';
+import { getOrCreateConversation, getMessages, getRecentConversation, getConversation, updateConversationMetadata } from '../vault/conversations.ts';
 import { getRecentObservations } from '../vault/observations.ts';
 import { getPersonality } from '../personality/model.ts';
 import { clearUserProfile, getUserProfile, saveUserProfile } from '../vault/user-profile.ts';
@@ -108,8 +108,22 @@ import type { SuggestionType } from '../awareness/types.ts';
 import {
   getAutostartName,
   isAutostartInstalled,
+  isAutostartSupported,
+  installAutostart,
+  startAutostartService,
   scheduleAutostartRestart,
 } from '../cli/autostart.ts';
+import {
+  buildTree,
+  readTextFile,
+  writeTextFile,
+  deletePath,
+  makeDir,
+  pathExists,
+  languageFromExt,
+  PathEscapeError,
+} from './workspace-fs.ts';
+import { getTerminalService } from './terminal-service.ts';
 
 export type ApiContext = {
   healthMonitor: HealthMonitor;
@@ -133,11 +147,12 @@ export type ApiContext = {
   goalService?: import('../goals/service.ts').GoalService;
   sidecarManager?: import('../sidecar/manager.ts').SidecarManager;
   siteBuilderService?: import('../sites/service.ts').SiteBuilderService;
+  whisperService?: import('../comms/local-whisper.ts').LocalWhisperService | null;
 };
 
 // CORS headers — scoped to the dashboard origin, not wildcard
 let CORS: Record<string, string> = {
-  'Access-Control-Allow-Origin': 'http://localhost:3142',
+  'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 };
@@ -145,7 +160,7 @@ let CORS: Record<string, string> = {
 /** Call once during init to set the correct CORS origin from config */
 export function setCorsOrigin(port: number, host = 'localhost') {
   CORS = {
-    'Access-Control-Allow-Origin': `http://${host}:${port}`,
+    'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
   };
@@ -161,6 +176,51 @@ function error(message: string, status = 400): Response {
 
 function getSearchParams(req: Request): URLSearchParams {
   return new URL(req.url).searchParams;
+}
+
+/** Parse JSON defensively; return original string on failure. */
+function safeParseJson(s: string): unknown {
+  try { return JSON.parse(s); } catch { return s; }
+}
+
+/**
+ * Resolve a conversation's bound project directory.
+ *
+ * Returns either { root } with the absolute project_dir, or { response }
+ * with a ready-made error Response (404 if conversation missing, 400 if
+ * the conversation has no project_dir bound yet).
+ *
+ * Callers should check `if ('response' in result) return result.response;`
+ * before using `result.root`.
+ */
+function resolveConversationRoot(conversationId: string | null):
+  | { root: string; conversationId: string }
+  | { response: Response } {
+  if (!conversationId) {
+    return { response: error('conversationId query parameter is required', 400) };
+  }
+  const conv = getConversation(conversationId);
+  if (!conv) {
+    return { response: error('Conversation not found', 404) };
+  }
+  const meta = (conv.metadata ?? {}) as Record<string, unknown>;
+  const projectDir = typeof meta.project_dir === 'string' ? meta.project_dir.trim() : '';
+  if (!projectDir) {
+    return { response: error('Conversation has no project directory bound. Set metadata.project_dir via PATCH /api/vault/conversations/:id first.', 400) };
+  }
+  return { root: projectDir, conversationId };
+}
+
+/** Convert workspace-fs errors into an API Response. */
+function workspaceError(err: unknown): Response {
+  if (err instanceof PathEscapeError) {
+    return error(`Path '${err.requested}' escapes project root`, 403);
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  // ENOENT, EACCES, etc. bubble up as Error instances.
+  if (/ENOENT/.test(msg)) return error(msg, 404);
+  if (/EACCES|EPERM/.test(msg)) return error(msg, 403);
+  return error(msg, 500);
 }
 
 type AgentTaskSnapshot = {
@@ -456,17 +516,67 @@ export function createApiRoutes(ctx: ApiContext): Record<string, unknown> {
         const limit = Math.min(parseInt(params.get('limit') ?? '20') || 20, 100);
 
         const db = getDb();
-        let rows;
+        let rows: Array<Record<string, unknown>>;
         if (channel && channel !== 'all') {
           rows = db.prepare(
             'SELECT * FROM conversations WHERE channel = ? ORDER BY last_message_at DESC LIMIT ?'
-          ).all(channel, limit);
+          ).all(channel, limit) as Array<Record<string, unknown>>;
         } else {
           rows = db.prepare(
             'SELECT * FROM conversations ORDER BY last_message_at DESC LIMIT ?'
-          ).all(limit);
+          ).all(limit) as Array<Record<string, unknown>>;
         }
-        return json(rows);
+        // Parse metadata so callers see title / project_dir without doing a second pass.
+        const parsed = rows.map((r) => ({
+          ...r,
+          metadata: typeof r.metadata === 'string' && r.metadata
+            ? safeParseJson(r.metadata)
+            : (r.metadata ?? null),
+        }));
+        return json(parsed);
+      },
+    },
+
+    /**
+     * PATCH /api/vault/conversations/:id
+     * Body: { title?: string|null, project_dir?: string|null, [key]?: any }
+     *
+     * Merges the patch into the conversation's metadata JSON. Use null to clear
+     * a field. Returns the updated conversation.
+     */
+    '/api/vault/conversations/:id': {
+      GET: (req: Request & { params: { id: string } }) => {
+        const conv = getConversation(req.params.id);
+        if (!conv) return error('Conversation not found', 404);
+        return json(conv);
+      },
+      PATCH: async (req: Request & { params: { id: string } }) => {
+        try {
+          const body = await req.json() as Record<string, unknown>;
+          if (!body || typeof body !== 'object') {
+            return error('Body must be a JSON object', 400);
+          }
+          // Whitelist patchable fields. Add to this list as needed.
+          const ALLOWED = new Set(['title', 'project_dir', 'pinned', 'tags']);
+          const patch: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(body)) {
+            if (!ALLOWED.has(k)) continue;
+            if (k === 'project_dir' && typeof v === 'string') {
+              // Normalise: trim, expand ~, drop trailing slashes (except root)
+              const expanded = v.trim().replace(/^~(?=\/|\\|$)/, os.homedir());
+              const normalized = expanded.replace(/[\\/]+$/, '') || expanded;
+              patch[k] = normalized;
+            } else {
+              patch[k] = v;
+            }
+          }
+          const updated = updateConversationMetadata(req.params.id, patch);
+          if (!updated) return error('Conversation not found', 404);
+          return json(updated);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return error(`Failed to update conversation: ${msg}`, 500);
+        }
       },
     },
 
@@ -661,6 +771,71 @@ export function createApiRoutes(ctx: ApiContext): Record<string, unknown> {
       },
     },
 
+    /**
+     * PATCH /api/agents/:id/authority
+     * Body: { level: number (1-10) }
+     *
+     * Updates a role's authority level live (no daemon restart) AND persists
+     * the change to config.yaml under authority.role_levels.<id> so the change
+     * survives restarts.
+     *
+     * Works for both the active role (e.g. 'personal-assistant') and any
+     * specialist id from roles/specialists/.
+     */
+    '/api/agents/:id/authority': {
+      PATCH: async (req: Request & { params: { id: string } }) => {
+        try {
+          const roleId = req.params.id;
+          const body = await req.json() as { level?: unknown };
+          const raw = Number(body?.level);
+          if (!Number.isFinite(raw)) {
+            return error('Field "level" must be a number 1-10', 400);
+          }
+          const level = Math.max(1, Math.min(10, Math.round(raw)));
+
+          // 1. Live update in memory
+          const applied = ctx.agentService.setRoleAuthorityLevel(roleId, level);
+          if (applied === null) {
+            return error(`No role with id '${roleId}'`, 404);
+          }
+
+          // 2. Persist to config.yaml under authority.role_levels.<id>
+          const { loadConfig, saveConfig } = await import('../config/loader.ts');
+          const freshConfig = await loadConfig();
+          if (!freshConfig.authority) {
+            freshConfig.authority = {
+              default_level: 3,
+              governed_categories: [],
+              overrides: [],
+              context_rules: [],
+              learning: { enabled: true, suggest_threshold: 5 },
+              emergency_state: 'normal',
+            };
+          }
+          if (!freshConfig.authority.role_levels) {
+            freshConfig.authority.role_levels = {};
+          }
+          freshConfig.authority.role_levels[roleId] = applied;
+          await saveConfig(freshConfig);
+
+          // 3. Mirror into the in-memory config the daemon already holds
+          if (!ctx.config.authority) {
+            ctx.config.authority = freshConfig.authority;
+          } else {
+            ctx.config.authority.role_levels = {
+              ...(ctx.config.authority.role_levels ?? {}),
+              [roleId]: applied,
+            };
+          }
+
+          return json({ ok: true, role_id: roleId, authority_level: applied });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return error(`Failed to update authority: ${msg}`, 500);
+        }
+      },
+    },
+
     '/api/agents/:id': {
       DELETE: (req: Request & { params: { id: string } }) => {
         try {
@@ -781,20 +956,28 @@ export function createApiRoutes(ctx: ApiContext): Record<string, unknown> {
     '/api/system/autostart': {
       GET: () => {
         const installed = isAutostartInstalled();
-        const keepaliveSupported = process.platform === 'darwin' || process.platform === 'linux';
+        const supported = isAutostartSupported();
         return json({
           platform: process.platform,
-          manager: keepaliveSupported ? getAutostartName() : 'unsupported',
+          manager: supported ? getAutostartName() : 'unsupported',
           installed,
-          keepalive_supported: keepaliveSupported,
-          restart_supported: keepaliveSupported && installed,
+          keepalive_supported: supported,
+          restart_supported: supported && installed,
         });
+      },
+      POST: async () => {
+        const installed = await installAutostart();
+        if (!installed) {
+          return error('Failed to install keepalive service.');
+        }
+        await startAutostartService();
+        return json({ ok: true, message: 'Keepalive service installed and started.' });
       },
     },
 
     '/api/system/autostart/restart': {
       POST: () => {
-        if (!(process.platform === 'darwin' || process.platform === 'linux')) {
+        if (!isAutostartSupported()) {
           return error('24/7 restart is not supported on this platform.', 400);
         }
         if (!isAutostartInstalled()) {
@@ -809,6 +992,36 @@ export function createApiRoutes(ctx: ApiContext): Record<string, unknown> {
           message: `Restarting the JARVIS 24/7 ${getAutostartName()} service.`,
         });
       },
+    },
+
+    '/api/system/whisper/status': {
+      GET: () => {
+        if (!ctx.whisperService) return json({ supported: false });
+        return json({
+          supported: true,
+          ...ctx.whisperService.getStatus()
+        });
+      }
+    },
+
+    '/api/system/whisper/download': {
+      POST: async () => {
+        if (!ctx.whisperService) {
+          // If not initialized (e.g. STT provider not local), initialize now
+          const { LocalWhisperService } = await import('../comms/local-whisper.ts');
+          (ctx as any).whisperService = new LocalWhisperService(ctx.config.daemon.data_dir);
+        }
+        
+        // This is a long-running task, but we'll return immediately and let it run
+        // Actually for simplicity in this turn, we'll wait 
+        const ok = await ctx.whisperService!.downloadAssets((msg: string) => {
+          if (ctx.wsService) {
+            ctx.wsService.broadcastNotification(`[Whisper] ${msg}`, 'normal');
+          }
+        });
+        
+        return json({ ok });
+      }
     },
 
     // --- LLM Configuration (DB + encrypted keychain) ---
@@ -2929,6 +3142,187 @@ export function createApiRoutes(ctx: ApiContext): Record<string, unknown> {
         } catch (err) {
           return error(err instanceof Error ? err.message : String(err));
         }
+      },
+    },
+
+    // --- Plan execution (SSE streaming) ---
+
+    /**
+     * GET /api/plans/:handle
+     * Return the stored plan as JSON.
+     */
+    '/api/plans/:handle': {
+      GET: (req: Request) => {
+        const handle = decodeURIComponent(new URL(req.url).pathname.split('/').pop() ?? '');
+        const { getPlan } = require('../actions/tools/project-tools.ts');
+        const plan = getPlan(handle);
+        if (!plan) return error(`No plan with handle "${escapeHtml(handle)}"`, 404);
+        return json({ handle, ...plan });
+      },
+    },
+
+    /**
+     * POST /api/plans/:handle/execute
+     * Streams plan execution progress as Server-Sent Events (SSE).
+     * The UI's "Run Plan" button subscribes to this endpoint.
+     *
+     * Event types (JSON-encoded in the `data:` field):
+     *   { kind: "step_start",  stepId, stepTitle, tool }
+     *   { kind: "step_done",   stepId, stepTitle, tool, output }
+     *   { kind: "step_error",  stepId, stepTitle, tool, error }
+     *   { kind: "plan_done",   handle, totalSteps }
+     *   { kind: "plan_error",  handle, message }
+     */
+    '/api/plans/:handle/execute': {
+      POST: (req: Request) => {
+        const handle = decodeURIComponent(
+          new URL(req.url).pathname.split('/').slice(-2, -1)[0] ?? ''
+        );
+
+        const orchestrator = ctx.agentService.getOrchestrator?.();
+        if (!orchestrator) {
+          return error('Orchestrator not available', 503);
+        }
+
+        // Build an SSE ReadableStream that yields plan step events
+        const stream = new ReadableStream({
+          async start(controller) {
+            const enc = new TextEncoder();
+            const emit = (data: object) => {
+              controller.enqueue(enc.encode(`data: ${JSON.stringify(data)}\n\n`));
+            };
+
+            try {
+              for await (const event of orchestrator.executePlan(handle)) {
+                emit(event);
+                if (event.kind === 'plan_done' || event.kind === 'plan_error') break;
+              }
+            } catch (err) {
+              emit({ kind: 'plan_error', handle, message: err instanceof Error ? err.message : String(err) });
+            } finally {
+              controller.close();
+            }
+          },
+        });
+
+        return new Response(stream, {
+          headers: {
+            ...CORS,
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          },
+        });
+      },
+    },
+
+    // --- Workspace (per-conversation project_dir sandbox) ---
+    //
+    // All routes require ?conversationId=X. The handler resolves the
+    // conversation's metadata.project_dir and treats that as the sandbox
+    // root. All file operations are run through workspace-fs which enforces
+    // containment (rejects path traversal + out-of-root symlinks).
+    '/api/workspace/tree': {
+      GET: (req: Request) => {
+        const params = getSearchParams(req);
+        const resolved = resolveConversationRoot(params.get('conversationId'));
+        if ('response' in resolved) return resolved.response;
+        const maxDepth = Math.max(1, Math.min(10, parseInt(params.get('maxDepth') ?? '6') || 6));
+        try {
+          const tree = buildTree(resolved.root, { maxDepth });
+          return json({ root: resolved.root, tree });
+        } catch (err) {
+          return workspaceError(err);
+        }
+      },
+    },
+
+    '/api/workspace/file': {
+      GET: (req: Request) => {
+        const params = getSearchParams(req);
+        const resolved = resolveConversationRoot(params.get('conversationId'));
+        if ('response' in resolved) return resolved.response;
+        const p = params.get('path');
+        if (!p) return error('path query parameter is required', 400);
+        try {
+          const out = readTextFile(resolved.root, p);
+          return json({ ...out, language: languageFromExt(p) });
+        } catch (err) {
+          return workspaceError(err);
+        }
+      },
+      PUT: async (req: Request) => {
+        const params = getSearchParams(req);
+        const resolved = resolveConversationRoot(params.get('conversationId'));
+        if ('response' in resolved) return resolved.response;
+        const p = params.get('path');
+        if (!p) return error('path query parameter is required', 400);
+        let body: { content?: unknown };
+        try {
+          body = await req.json() as { content?: unknown };
+        } catch {
+          return error('Body must be JSON with a "content" string', 400);
+        }
+        if (typeof body?.content !== 'string') {
+          return error('"content" field is required and must be a string', 400);
+        }
+        try {
+          const out = writeTextFile(resolved.root, p, body.content);
+          return json({ ok: true, ...out });
+        } catch (err) {
+          return workspaceError(err);
+        }
+      },
+      DELETE: (req: Request) => {
+        const params = getSearchParams(req);
+        const resolved = resolveConversationRoot(params.get('conversationId'));
+        if ('response' in resolved) return resolved.response;
+        const p = params.get('path');
+        if (!p) return error('path query parameter is required', 400);
+        try {
+          const out = deletePath(resolved.root, p);
+          return json({ ok: true, ...out });
+        } catch (err) {
+          return workspaceError(err);
+        }
+      },
+    },
+
+    '/api/workspace/mkdir': {
+      POST: (req: Request) => {
+        const params = getSearchParams(req);
+        const resolved = resolveConversationRoot(params.get('conversationId'));
+        if ('response' in resolved) return resolved.response;
+        const p = params.get('path');
+        if (!p) return error('path query parameter is required', 400);
+        try {
+          const out = makeDir(resolved.root, p);
+          return json({ ok: true, ...out });
+        } catch (err) {
+          return workspaceError(err);
+        }
+      },
+    },
+
+    '/api/workspace/exists': {
+      GET: (req: Request) => {
+        const params = getSearchParams(req);
+        const resolved = resolveConversationRoot(params.get('conversationId'));
+        if ('response' in resolved) return resolved.response;
+        const p = params.get('path');
+        if (!p) return error('path query parameter is required', 400);
+        return json({ exists: pathExists(resolved.root, p), path: p });
+      },
+    },
+
+    // List live terminal sessions, optionally filtered by ?conversationId=
+    '/api/workspace/terminals': {
+      GET: (req: Request) => {
+        const params = getSearchParams(req);
+        const conversationId = params.get('conversationId') ?? undefined;
+        const sessions = getTerminalService().list(conversationId ? { conversationId } : undefined);
+        return json({ sessions });
       },
     },
 

@@ -96,7 +96,15 @@ function applyEnvOverrides(config: JarvisConfig): void {
 }
 
 export async function loadConfig(configPath?: string): Promise<JarvisConfig> {
-  const path = configPath || expandTilde('~/.jarvis/config.yaml');
+  let path = configPath;
+  if (!path) {
+    const localPath = join(process.cwd(), 'config.yaml');
+    if (await Bun.file(localPath).exists()) {
+      path = localPath;
+    } else {
+      path = expandTilde('~/.jarvis/config.yaml');
+    }
+  }
 
   const file = Bun.file(path);
   const exists = await file.exists();
@@ -135,7 +143,15 @@ export async function saveConfig(
   config: JarvisConfig,
   configPath?: string
 ): Promise<void> {
-  const path = configPath || expandTilde('~/.jarvis/config.yaml');
+  let path = configPath;
+  if (!path) {
+    const localPath = join(process.cwd(), 'config.yaml');
+    if (await Bun.file(localPath).exists()) {
+      path = localPath;
+    } else {
+      path = expandTilde('~/.jarvis/config.yaml');
+    }
+  }
 
   try {
     const yaml = YAML.stringify(config, {

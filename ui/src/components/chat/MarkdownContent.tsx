@@ -10,6 +10,80 @@ type Props = {
 };
 
 const DOC_MARKER_RE = /<!-- jarvis:document id="([^"]+)" title="([^"]+)" format="([^"]+)" size="([^"]+)" -->/g;
+const PLAN_MARKER_RE = /<!-- jarvis:plan handle="([^"]+)" steps="(\d+)" auto="([01])" data="([^"]+)" -->/g;
+
+type PlanStep = { id: number; title: string; tool: string; arguments?: Record<string, unknown>; why?: string };
+type PlanData = { handle?: string; goal: string; reasoning?: string; steps: PlanStep[]; auto_execute?: boolean };
+
+function decodePlan(b64: string): PlanData | null {
+  try {
+    const json = typeof atob === 'function' ? atob(b64) : Buffer.from(b64, 'base64').toString('utf-8');
+    return JSON.parse(json) as PlanData;
+  } catch {
+    return null;
+  }
+}
+
+function PlanCard({ handle, auto, data }: { handle: string; auto: boolean; data: string }) {
+  const plan = decodePlan(data);
+  if (!plan) return null;
+
+  return (
+    <div
+      style={{
+        margin: '10px 0',
+        padding: '14px 16px',
+        borderRadius: 12,
+        border: '1px solid rgba(109, 100, 246, 0.35)',
+        background: 'rgba(109, 100, 246, 0.08)',
+        backdropFilter: 'blur(6px)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+        <span style={{ fontSize: 12, letterSpacing: 1, color: '#b0abfa', fontWeight: 700 }}>
+          JARVIS PLAN
+        </span>
+        <span
+          style={{
+            fontSize: 10,
+            padding: '2px 8px',
+            borderRadius: 999,
+            background: auto ? 'rgba(43, 203, 186, 0.2)' : 'rgba(255, 200, 80, 0.2)',
+            color: auto ? '#5bd8bd' : '#ffd480',
+          }}
+        >
+          {auto ? 'AUTO-EXECUTE' : 'AWAITING APPROVAL'}
+        </span>
+        <span style={{ fontSize: 10, color: '#888', marginLeft: 'auto' }}>#{handle}</span>
+      </div>
+      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 4, color: '#fff' }}>{plan.goal}</div>
+      {plan.reasoning && (
+        <div style={{ fontSize: 13, color: '#b8b8c8', marginBottom: 10 }}>{plan.reasoning}</div>
+      )}
+      <ol style={{ margin: 0, paddingLeft: 20 }}>
+        {plan.steps.map((s) => (
+          <li key={s.id} style={{ marginBottom: 6, fontSize: 13 }}>
+            <span style={{ color: '#e2e2ec', fontWeight: 500 }}>{s.title}</span>{' '}
+            <code
+              style={{
+                fontSize: 11,
+                background: 'rgba(255,255,255,0.08)',
+                padding: '1px 6px',
+                borderRadius: 4,
+                color: '#8ce1ca',
+              }}
+            >
+              {s.tool}
+            </code>
+            {s.why && (
+              <div style={{ fontSize: 11, color: '#8a8a9a', marginTop: 2 }}>{s.why}</div>
+            )}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -250,52 +324,60 @@ const components: Components = {
 };
 
 export function MarkdownContent({ content }: Props) {
+  // Strip the raw ```jarvis-plan fenced blocks since the <!-- jarvis:plan --> marker
+  // already renders a proper card — avoids duplicating plan content.
+  const cleaned = content.replace(/```jarvis-plan[\s\S]*?```/g, '').replace(/\n{3,}/g, '\n\n');
+
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  const re = new RegExp(DOC_MARKER_RE.source, 'g');
 
-  while ((match = re.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      const text = content.slice(lastIndex, match.index).trim();
-      if (text) {
-        parts.push(
-          <ReactMarkdown
-            key={`md-${lastIndex}`}
-            remarkPlugins={[remarkGfm]}
-            rehypePlugins={[rehypeHighlight]}
-            components={components}
-          >
-            {text}
-          </ReactMarkdown>
-        );
-      }
+  const docRe = new RegExp(DOC_MARKER_RE.source, 'g');
+  const planRe = new RegExp(PLAN_MARKER_RE.source, 'g');
+  type Hit = { start: number; end: number; kind: 'doc' | 'plan'; groups: string[] };
+  const hits: Hit[] = [];
+
+  let m: RegExpExecArray | null;
+  while ((m = docRe.exec(cleaned)) !== null) {
+    hits.push({ start: m.index, end: m.index + m[0].length, kind: 'doc', groups: m.slice(1) as string[] });
+  }
+  while ((m = planRe.exec(cleaned)) !== null) {
+    hits.push({ start: m.index, end: m.index + m[0].length, kind: 'plan', groups: m.slice(1) as string[] });
+  }
+  hits.sort((a, b) => a.start - b.start);
+
+  const pushText = (from: number, to: number, keyBase: string) => {
+    const text = cleaned.slice(from, to).trim();
+    if (text) {
+      parts.push(
+        <ReactMarkdown
+          key={`md-${keyBase}`}
+          remarkPlugins={[remarkGfm]}
+          rehypePlugins={[rehypeHighlight]}
+          components={components}
+        >
+          {text}
+        </ReactMarkdown>
+      );
     }
-    parts.push(
-      <DocumentCard
-        key={`doc-${match[1]}`}
-        id={match[1]!}
-        title={match[2]!}
-        format={match[3]!}
-        size={match[4]!}
-      />
-    );
-    lastIndex = match.index + match[0].length;
+  };
+
+  for (const hit of hits) {
+    if (hit.start > lastIndex) pushText(lastIndex, hit.start, String(lastIndex));
+    if (hit.kind === 'doc') {
+      const [id, title, format, size] = hit.groups;
+      parts.push(
+        <DocumentCard key={`doc-${id}-${hit.start}`} id={id!} title={title!} format={format!} size={size!} />
+      );
+    } else {
+      const [handle, , auto, data] = hit.groups;
+      parts.push(
+        <PlanCard key={`plan-${handle}-${hit.start}`} handle={handle!} auto={auto === '1'} data={data!} />
+      );
+    }
+    lastIndex = hit.end;
   }
 
-  const remaining = content.slice(lastIndex).trim();
-  if (remaining) {
-    parts.push(
-      <ReactMarkdown
-        key={`md-${lastIndex}`}
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHighlight]}
-        components={components}
-      >
-        {remaining}
-      </ReactMarkdown>
-    );
-  }
+  pushText(lastIndex, cleaned.length, `tail-${lastIndex}`);
 
   return <div className="markdown-content">{parts}</div>;
 }

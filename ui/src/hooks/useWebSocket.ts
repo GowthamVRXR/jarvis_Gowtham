@@ -82,6 +82,16 @@ export type AgentActivityEvent = {
   timestamp: number;
 };
 
+/**
+ * Workspace terminal events broadcast over the WS subprotocol.
+ * Consumers (the WorkspacePage TerminalPanel) filter by conversationId / sessionId.
+ */
+export type TerminalEvent =
+  | { kind: "started"; sessionId: string; conversationId: string; command: string; cwd: string; ts: number }
+  | { kind: "out"; sessionId: string; conversationId: string; stream: "stdout" | "stderr"; data: string; ts: number }
+  | { kind: "exit"; sessionId: string; conversationId: string; code: number | null; ts: number }
+  | { kind: "error"; message: string; ts: number };
+
 export type VoiceCallbacks = {
   onTTSBinary: (data: ArrayBuffer) => void;
   onTTSStart: (requestId: string) => void;
@@ -160,55 +170,17 @@ function extractNestedMessage(value: unknown): string | null {
 }
 
 function formatProviderErrorMessage(raw: string | undefined): string {
-  const fallback = "Couldn't reach your AI provider. Check your API key, network connection, or fallback settings.";
-  if (!raw) return fallback;
-
-  let normalized = raw.trim();
+  let normalized = raw?.trim() ?? "Unknown error";
   try {
     const parsed = JSON.parse(normalized) as unknown;
     normalized = extractNestedMessage(parsed) ?? normalized;
-  } catch {
-    const jsonMatch = normalized.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      try {
-        const parsed = JSON.parse(jsonMatch[0]) as unknown;
-        normalized = extractNestedMessage(parsed) ?? normalized;
-      } catch {
-        // Keep the original string when embedded JSON is malformed.
-      }
-    }
-  }
-
-  const lowered = normalized.toLowerCase();
-  if (
-    lowered.includes("api key") ||
-    lowered.includes("authentication") ||
-    lowered.includes("unauthorized") ||
-    lowered.includes("invalid_api_key") ||
-    lowered.includes("invalid x-api-key") ||
-    lowered.includes("incorrect api key") ||
-    lowered.includes("401")
-  ) {
-    return "Couldn't reach your AI provider. Check your API key and model settings.";
-  }
-
-  if (
-    lowered.includes("timeout") ||
-    lowered.includes("temporarily unavailable") ||
-    lowered.includes("503") ||
-    lowered.includes("429") ||
-    lowered.includes("econnrefused") ||
-    lowered.includes("enotfound") ||
-    lowered.includes("network")
-  ) {
-    return "Couldn't reach your AI provider right now. Check your connection, provider status, or fallback settings.";
-  }
-
-  return fallback;
+  } catch {}
+  return `Provider Error: ${normalized}`;
 }
 
 export function useWebSocket() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [taskEvents, setTaskEvents] = useState<TaskEvent[]>([]);
   const [contentEvents, setContentEvents] = useState<ContentEvent[]>([]);
@@ -216,6 +188,7 @@ export function useWebSocket() {
   const [workflowEvents, setWorkflowEvents] = useState<WorkflowEvent[]>([]);
   const [goalEvents, setGoalEvents] = useState<GoalEvent[]>([]);
   const [siteEvents, setSiteEvents] = useState<SiteEvent[]>([]);
+  const [terminalEvents, setTerminalEvents] = useState<TerminalEvent[]>([]);
   const [notices, setNotices] = useState<SystemNotice[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const streamBufferRef = useRef<string>("");
@@ -223,6 +196,12 @@ export function useWebSocket() {
   const toolCallsRef = useRef<ToolCall[]>([]);
   const subAgentEventsRef = useRef<SubAgentEvent[]>([]);
   const voiceCallbacksRef = useRef<VoiceCallbacks | null>(null);
+  const activeConversationIdRef = useRef<string | null>(null);
+
+  // Keep ref in sync with state so sendMessage callback always reads latest
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
 
   const connect = useCallback(() => {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -237,6 +216,10 @@ export function useWebSocket() {
         const resp = await fetch("/api/vault/conversations/active?channel=websocket");
         if (resp.ok) {
           const data = await resp.json();
+          if (data.conversation?.id) {
+            setActiveConversationId(data.conversation.id);
+            activeConversationIdRef.current = data.conversation.id;
+          }
           if (data.messages && data.messages.length > 0) {
             const restored: ChatMessage[] = data.messages.map((m: any) => ({
               id: m.id,
@@ -475,11 +458,8 @@ export function useWebSocket() {
         };
         setContentEvents((prev) => [...prev, event]);
       } else if (payload.source === "awareness_event") {
-        // Awareness events (context changes, suggestions, etc.)
         const awarenessEvent = payload.event as { type: string; data: Record<string, unknown> };
         if (awarenessEvent?.type === "suggestion_ready") {
-          // Suggestion events also arrive via broadcastNotification as chat messages,
-          // so no need to duplicate here — just log for debugging
           console.log("[WS] Awareness suggestion:", awarenessEvent.data.title);
         }
       } else if (payload.source === "sidecar_event" && payload.event?.type === "sidecar_disconnect") {
@@ -517,6 +497,31 @@ export function useWebSocket() {
       streamIdRef.current = null;
       toolCallsRef.current = [];
       subAgentEventsRef.current = [];
+    } else if (msg.type === "terminal_started") {
+      const s = msg.payload?.session;
+      if (s) {
+        setTerminalEvents((prev) => [
+          ...prev.slice(-500),
+          { kind: "started", sessionId: s.sessionId, conversationId: s.conversationId, command: s.command, cwd: s.cwd, ts: msg.timestamp },
+        ]);
+      }
+    } else if (msg.type === "terminal_out") {
+      const p = msg.payload ?? {};
+      setTerminalEvents((prev) => [
+        ...prev.slice(-500),
+        { kind: "out", sessionId: p.sessionId, conversationId: p.conversationId, stream: p.stream, data: p.data ?? "", ts: msg.timestamp },
+      ]);
+    } else if (msg.type === "terminal_exit") {
+      const p = msg.payload ?? {};
+      setTerminalEvents((prev) => [
+        ...prev.slice(-500),
+        { kind: "exit", sessionId: p.sessionId, conversationId: p.conversationId, code: p.code ?? null, ts: msg.timestamp },
+      ]);
+    } else if (msg.type === "terminal_error") {
+      setTerminalEvents((prev) => [
+        ...prev.slice(-500),
+        { kind: "error", message: msg.payload?.message ?? "terminal error", ts: msg.timestamp },
+      ]);
     }
   }, []);
 
@@ -527,13 +532,40 @@ export function useWebSocket() {
     };
   }, [connect]);
 
+  const switchConversation = useCallback(async (id: string | null) => {
+    setActiveConversationId(id);
+    activeConversationIdRef.current = id;
+    if (!id) {
+      setMessages([]); // New conversation — blank slate
+      return;
+    }
+    // Fetch messages for the specific conversation
+    try {
+      const resp = await fetch(`/api/vault/conversations/${id}/messages`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const msgs = Array.isArray(data) ? data : (data.messages || []);
+        const restored: ChatMessage[] = msgs.map((m: any) => ({
+          id: m.id,
+          role: m.role as MessageRole,
+          content: m.content,
+          timestamp: m.created_at,
+          toolCalls: m.tool_calls ?? undefined,
+        }));
+        setMessages(restored);
+      }
+    } catch (err) {
+      console.warn("[WS] Failed to load conversation messages:", err);
+    }
+  }, []);
+
   const sendMessage = useCallback(
     (text: string, options?: { projectId?: string }) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
       const id = crypto.randomUUID();
 
-      // Add user message to local state
+      // Add user message to local state immediately
       setMessages((prev) => [
         ...prev,
         {
@@ -545,28 +577,47 @@ export function useWebSocket() {
         },
       ]);
 
-      // Send to server
+      // Send to server with conversationId
       const msg: WSMessage = {
         type: "chat",
         payload: {
           text,
           ...(options?.projectId ? { projectId: options.projectId } : {}),
+          ...(activeConversationIdRef.current ? { conversationId: activeConversationIdRef.current } : {}),
         },
         id,
         timestamp: Date.now(),
       };
       wsRef.current.send(JSON.stringify(msg));
     },
-    []
+    [] // uses ref — no dependency needed
   );
 
   const dismissNotice = useCallback((noticeId: string) => {
     setNotices((prev) => prev.filter((notice) => notice.id !== noticeId));
   }, []);
 
+  const registerVoiceCallbacks = useCallback((callbacks: VoiceCallbacks) => {
+    voiceCallbacksRef.current = callbacks;
+  }, []);
+
   return {
-    messages, isConnected, sendMessage, taskEvents, contentEvents, agentActivity, workflowEvents, goalEvents, siteEvents, notices, dismissNotice,
+    messages,
+    isConnected,
+    sendMessage,
+    taskEvents,
+    contentEvents,
+    agentActivity,
+    workflowEvents,
+    goalEvents,
+    siteEvents,
+    terminalEvents,
+    notices,
+    dismissNotice,
     wsRef,
     voiceCallbacksRef,
+    registerVoiceCallbacks,
+    activeConversationId,
+    switchConversation,
   };
 }

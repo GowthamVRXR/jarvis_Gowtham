@@ -64,6 +64,14 @@ authority:
   # 5: Full control
   default_level: 3
 
+  # Per-role authority level overrides (1-10, clamped).
+  # Keys are role ids from roles/*.yaml and roles/specialists/*.yaml.
+  # Lets you tune each expert's autonomy without editing their YAML.
+  # role_levels:
+  #   unreal-expert: 5
+  #   ai-ml-engineer: 5
+  #   generalist-expert: 2
+
 # Text-to-Speech (voice output)
 tts:
   enabled: false

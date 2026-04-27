@@ -43,6 +43,22 @@ export const TOOL_ACTION_MAP: Record<string, ActionCategory> = {
   content_pipeline: 'write_data',
   commitments: 'write_data',
   research_queue: 'read_data',
+
+  // Project / Antigravity engineering suite.
+  // All project tools are sandboxed to the configured projects_dir. `install_dependencies`
+  // is classified as execute_command (not install_software) because it's a project-local
+  // package-manager call inside the sandbox, not a system-wide installer — an L5 role
+  // can run it, consistent with being able to run shell commands in a project folder.
+  git_clone: 'write_data',
+  read_repo: 'read_data',
+  detect_project_type: 'read_data',
+  install_dependencies: 'execute_command',
+  run_project: 'execute_command',
+  run_project_logs: 'read_data',
+  stop_project: 'execute_command',
+  create_plan: 'write_data',
+  search_code: 'read_data',
+  execute_plan: 'execute_command',
 };
 
 /**
@@ -57,6 +73,7 @@ export const CATEGORY_ACTION_MAP: Record<string, ActionCategory> = {
   content: 'write_data',
   tasks: 'write_data',
   productivity: 'read_data',
+  project: 'execute_command',
 };
 
 /**

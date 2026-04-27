@@ -32,6 +32,9 @@ type TTSConfigData = {
     stability: number;
     similarity_boost: number;
   } | null;
+  local?: {
+    endpoint: string;
+  };
 };
 
 type ElevenLabsVoice = {
@@ -62,6 +65,8 @@ export function ChannelsPanel() {
   const [sttKey, setSttKey] = useState("");
   const [sttEndpoint, setSttEndpoint] = useState("http://localhost:8080");
   const [sttServerType, setSttServerType] = useState("whisper_cpp");
+  const [whisperStatus, setWhisperStatus] = useState<{ installed: boolean; running: boolean } | null>(null);
+  const [downloading, setDownloading] = useState(false);
 
   // TTS form
   const [ttsEnabled, setTtsEnabled] = useState(false);
@@ -73,6 +78,7 @@ export function ChannelsPanel() {
   const [elModel, setElModel] = useState("eleven_flash_v2_5");
   const [elVoices, setElVoices] = useState<ElevenLabsVoice[]>([]);
   const [elVoicesLoading, setElVoicesLoading] = useState(false);
+  const [ttsLocalEndpoint, setTtsLocalEndpoint] = useState("http://localhost:8000/api/tts");
 
   // Messages
   const [msg, setMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
@@ -99,6 +105,10 @@ export function ChannelsPanel() {
       setSttProvider(sttCfg.provider);
       if (sttCfg.local_endpoint) setSttEndpoint(sttCfg.local_endpoint);
       if (sttCfg.local_server_type) setSttServerType(sttCfg.local_server_type);
+      
+      if (sttCfg.provider === "local") {
+        api<{ installed: boolean; running: boolean }>("/api/system/whisper/status").then(setWhisperStatus).catch(() => {});
+      }
     }
   }, [sttCfg]);
 
@@ -111,6 +121,9 @@ export function ChannelsPanel() {
       if (ttsCfg.elevenlabs) {
         setElVoiceId(ttsCfg.elevenlabs.voice_id ?? "");
         setElModel(ttsCfg.elevenlabs.model);
+      }
+      if (ttsCfg.local?.endpoint) {
+        setTtsLocalEndpoint(ttsCfg.local.endpoint);
       }
     }
   }, [ttsCfg]);
@@ -190,6 +203,20 @@ export function ChannelsPanel() {
     }
   };
 
+  const downloadWhisper = async () => {
+    setDownloading(true);
+    setMsg({ text: "Starting download of Local Whisper assets... Check notifications for progress.", type: "success" });
+    try {
+      await api("/api/system/whisper/download", { method: "POST" });
+      const status = await api<{ installed: boolean; running: boolean }>("/api/system/whisper/status");
+      setWhisperStatus(status);
+      setMsg({ text: "Local Whisper assets ready. Save and restart JARVIS to start the server.", type: "success" });
+    } catch (err) {
+      setMsg({ text: "Download failed. Check daemon logs.", type: "error" });
+    }
+    setDownloading(false);
+  };
+
   const saveTTS = async () => {
     try {
       const body: Record<string, unknown> = {
@@ -205,6 +232,8 @@ export function ChannelsPanel() {
           voice_id: elVoiceId || undefined,
           model: elModel,
         };
+      } else if (ttsProvider === "local") {
+        body.local = { endpoint: ttsLocalEndpoint };
       }
 
       await api("/api/config/tts", {
@@ -371,7 +400,29 @@ export function ChannelsPanel() {
         )}
 
         {sttProvider === "local" && (
-          <>
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "4px" }}>
+            <div style={{ ...toggleRowStyle, padding: "8px", background: "rgba(255,255,255,0.03)", borderRadius: "6px" }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--j-text)" }}>
+                  Local Audio Engine
+                </div>
+                <div style={{ fontSize: "11px", color: "var(--j-text-dim)" }}>
+                  {whisperStatus?.installed 
+                    ? (whisperStatus?.running ? "✅ Engine online" : "❌ Engine installed but stopped") 
+                    : "⚠️ Assets missing (server.exe & model)"}
+                </div>
+              </div>
+              {!whisperStatus?.installed && (
+                <button 
+                  style={{ ...primaryBtnStyle, fontSize: "11px", padding: "4px 8px" }}
+                  onClick={downloadWhisper}
+                  disabled={downloading}
+                >
+                  {downloading ? "Downloading..." : "Download Engines & Model"}
+                </button>
+              )}
+            </div>
+
             <input
               style={inputStyle}
               type="text"
@@ -390,7 +441,7 @@ export function ChannelsPanel() {
                 <option value="openai_compatible">OpenAI-compatible</option>
               </select>
             </div>
-          </>
+          </div>
         )}
 
         <button style={{ ...primaryBtnStyle, marginTop: "8px" }} onClick={saveSTT}>
@@ -423,6 +474,7 @@ export function ChannelsPanel() {
           >
             <option value="edge">Edge TTS (Free)</option>
             <option value="elevenlabs">ElevenLabs (API Key)</option>
+            <option value="local">Local API</option>
           </select>
         </div>
 
@@ -513,6 +565,24 @@ export function ChannelsPanel() {
                 <option value="eleven_flash_v2_5">Flash v2.5 (Fast, low latency)</option>
                 <option value="eleven_multilingual_v2">Multilingual v2 (Higher quality)</option>
               </select>
+            </div>
+          </>
+        )}
+
+        {ttsProvider === "local" && (
+          <>
+            <p style={hintStyle}>
+              Uses a generic local HTTP endpoint. Text is sent via an <code>application/x-www-form-urlencoded</code> POST payload.
+            </p>
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px", marginTop: "8px" }}>
+              <span style={{ fontSize: "11px", color: "var(--j-text-muted)" }}>Endpoint URL</span>
+              <input
+                style={inputStyle}
+                type="text"
+                placeholder="http://localhost:8000/api/tts"
+                value={ttsLocalEndpoint}
+                onChange={e => setTtsLocalEndpoint(e.target.value)}
+              />
             </div>
           </>
         )}

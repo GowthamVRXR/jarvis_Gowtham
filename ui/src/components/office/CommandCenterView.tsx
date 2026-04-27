@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState, useEffect } from "react";
 import type { AgentActivityEvent } from "../../hooks/useWebSocket";
 
 export type LiveAgentInfo = {
@@ -31,6 +31,8 @@ export type AgentWithLive = {
 type Props = {
   agents: AgentWithLive[];
   agentActivity: AgentActivityEvent[];
+  /** Called when the user submits a new authority level for a role. */
+  onAuthorityChange?: (roleId: string, newLevel: number) => Promise<void> | void;
 };
 
 function formatTime(ts: number): string {
@@ -71,26 +73,150 @@ function AuthorityBar({
   authority,
   isPrimary,
   isActive,
+  editable,
+  onCommit,
 }: {
   authority: number;
   isPrimary?: boolean;
   isActive?: boolean;
+  /** Whether the badge is click-to-edit. */
+  editable?: boolean;
+  /** Called with the chosen level when the user confirms. */
+  onCommit?: (newLevel: number) => Promise<void> | void;
 }) {
   const pipClass = isPrimary ? "filled" : isActive ? "filled cyan" : "filled";
+
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(authority);
+  const [saving, setSaving] = useState(false);
+
+  // Sync draft with prop when not editing (server may push updates).
+  useEffect(() => {
+    if (!editing) setDraft(authority);
+  }, [authority, editing]);
+
+  function bump(delta: number) {
+    setDraft((d) => Math.max(1, Math.min(10, d + delta)));
+  }
+
+  async function commit() {
+    if (!onCommit || draft === authority) {
+      setEditing(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      await onCommit(draft);
+      setEditing(false);
+    } catch {
+      // keep editing open so the user can retry
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function cancel() {
+    setDraft(authority);
+    setEditing(false);
+  }
+
+  // Display draft value while editing so the pips track changes live.
+  const displayLevel = editing ? draft : authority;
+
   return (
     <div className="ag-authority-bar">
       {Array.from({ length: 10 }, (_, i) => (
         <div
           key={i}
-          className={`ag-authority-pip ${i < authority ? pipClass : "empty"}`}
+          className={`ag-authority-pip ${i < displayLevel ? pipClass : "empty"}`}
         />
       ))}
-      <span className="ag-authority-label">Auth {authority}</span>
+      {editing ? (
+        <span
+          className="ag-authority-edit"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 4,
+            marginLeft: 6,
+            fontSize: 11,
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            disabled={saving || draft <= 1}
+            onClick={() => bump(-1)}
+            style={authBtnStyle}
+            title="Decrease"
+          >−</button>
+          <span
+            style={{
+              minWidth: 18,
+              textAlign: "center",
+              fontVariantNumeric: "tabular-nums",
+              color: "var(--text-1, #fff)",
+            }}
+          >{draft}</span>
+          <button
+            type="button"
+            disabled={saving || draft >= 10}
+            onClick={() => bump(1)}
+            style={authBtnStyle}
+            title="Increase"
+          >+</button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={commit}
+            style={{ ...authBtnStyle, color: "var(--emerald, #10b981)" }}
+            title="Save"
+          >{saving ? "…" : "✓"}</button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={cancel}
+            style={{ ...authBtnStyle, color: "var(--text-3, #888)" }}
+            title="Cancel"
+          >✕</button>
+        </span>
+      ) : (
+        <span
+          className="ag-authority-label"
+          onClick={editable ? (e) => { e.stopPropagation(); setEditing(true); } : undefined}
+          style={editable ? { cursor: "pointer" } : undefined}
+          title={editable ? "Click to change authority level" : undefined}
+        >
+          Auth {authority}
+        </span>
+      )}
     </div>
   );
 }
 
-function AgentCard({ agent }: { agent: AgentWithLive }) {
+const authBtnStyle: React.CSSProperties = {
+  background: "transparent",
+  border: "1px solid var(--border, #333)",
+  borderRadius: 4,
+  width: 18,
+  height: 18,
+  padding: 0,
+  fontSize: 11,
+  lineHeight: 1,
+  color: "var(--text-2, #ccc)",
+  cursor: "pointer",
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+};
+
+function AgentCard({
+  agent,
+  onAuthorityChange,
+}: {
+  agent: AgentWithLive;
+  onAuthorityChange?: (roleId: string, newLevel: number) => Promise<void> | void;
+}) {
   const { live, isPrimary } = agent;
   const isBusy = Boolean(live?.busy);
   const isActive = isPrimary || isBusy;
@@ -145,6 +271,12 @@ function AgentCard({ agent }: { agent: AgentWithLive }) {
           authority={agent.authority}
           isPrimary={isPrimary}
           isActive={isActive && !isPrimary}
+          editable={Boolean(onAuthorityChange)}
+          onCommit={
+            onAuthorityChange
+              ? (newLevel) => onAuthorityChange(agent.roleId, newLevel)
+              : undefined
+          }
         />
         <div className="ag-footer-spacer" />
         <span className="ag-tools-badge">{agent.tools} tools</span>
@@ -154,7 +286,7 @@ function AgentCard({ agent }: { agent: AgentWithLive }) {
   );
 }
 
-export default function CommandCenterView({ agents, agentActivity }: Props) {
+export default function CommandCenterView({ agents, agentActivity, onAuthorityChange }: Props) {
   const activeAgents = agents.filter(
     (a) => a.isPrimary || a.live?.busy
   );
@@ -175,7 +307,11 @@ export default function CommandCenterView({ agents, agentActivity }: Props) {
               <div className="ag-section-label">Active</div>
               <div className="ag-grid">
                 {activeAgents.map((agent) => (
-                  <AgentCard key={agent.roleId} agent={agent} />
+                  <AgentCard
+                    key={agent.roleId}
+                    agent={agent}
+                    onAuthorityChange={onAuthorityChange}
+                  />
                 ))}
               </div>
             </>
@@ -186,7 +322,11 @@ export default function CommandCenterView({ agents, agentActivity }: Props) {
               <div className="ag-section-label">Idle</div>
               <div className="ag-grid">
                 {idleAgents.map((agent) => (
-                  <AgentCard key={agent.roleId} agent={agent} />
+                  <AgentCard
+                    key={agent.roleId}
+                    agent={agent}
+                    onAuthorityChange={onAuthorityChange}
+                  />
                 ))}
               </div>
             </>

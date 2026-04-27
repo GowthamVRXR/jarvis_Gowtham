@@ -19,8 +19,9 @@ import type { EmergencyState } from '../authority/emergency.ts';
 import { createCommitment, updateCommitmentStatus, updateCommitmentAssignee } from '../vault/commitments.ts';
 import { WebSocketServer, type WSMessage } from '../comms/websocket.ts';
 import { StreamRelay } from '../comms/streaming.ts';
-import { getOrCreateConversation, addMessage } from '../vault/conversations.ts';
+import { getOrCreateConversation, addMessage, getConversation } from '../vault/conversations.ts';
 import { maybeCreateUserProfileFollowupPrompt, recordUserProfileTurn } from '../user/profile-followup.ts';
+import { getTerminalService, type TerminalService, type TerminalEvent } from './terminal-service.ts';
 
 type VoiceSession = {
   requestId: string;
@@ -43,12 +44,17 @@ export class WebSocketService implements Service {
   private sttProvider: STTProvider | null = null;
   private voiceSessions = new Map<ServerWebSocket<unknown>, VoiceSession>();
   private siteBuilderService: import('../sites/service.ts').SiteBuilderService | null = null;
+  private terminalService: TerminalService;
+  private removeTerminalListener: (() => void) | null = null;
 
   constructor(port: number, agentService: AgentService) {
     this.port = port;
     this.agentService = agentService;
     this.wsServer = new WebSocketServer(port);
     this.streamRelay = new StreamRelay(this.wsServer);
+    this.terminalService = getTerminalService();
+    // Bridge TerminalService events → WS broadcast.
+    this.removeTerminalListener = this.terminalService.addListener((ev) => this.relayTerminalEvent(ev));
 
     // Wire delegation callback: when PA delegates to a specialist,
     // update the active task's assigned_to on the task board
@@ -161,6 +167,14 @@ export class WebSocketService implements Service {
 
   async stop(): Promise<void> {
     this._status = 'stopping';
+    // Tear down terminal listener + sessions before closing the WS server.
+    if (this.removeTerminalListener) {
+      try { this.removeTerminalListener(); } catch { /* ignore */ }
+      this.removeTerminalListener = null;
+    }
+    try { this.terminalService.shutdown(); } catch (err) {
+      console.error('[WSService] terminal shutdown error:', err);
+    }
     this.wsServer.stop();
     this._status = 'stopped';
     console.log('[WSService] Stopped');
@@ -511,6 +525,15 @@ export class WebSocketService implements Service {
         return undefined;
       }
 
+      case 'terminal_start':
+        return this.handleTerminalStart(msg);
+
+      case 'terminal_input':
+        return this.handleTerminalInput(msg);
+
+      case 'terminal_stop':
+        return this.handleTerminalStop(msg);
+
       default:
         return {
           type: 'error',
@@ -521,11 +544,131 @@ export class WebSocketService implements Service {
   }
 
   /**
+   * Broadcast a terminal event to all connected clients. Clients filter by
+   * sessionId / conversationId to only render events for their own panel.
+   */
+  private relayTerminalEvent(ev: TerminalEvent): void {
+    let message: WSMessage;
+    if (ev.kind === 'started') {
+      message = { type: 'terminal_started', payload: { session: ev.session }, timestamp: Date.now() };
+    } else if (ev.kind === 'out') {
+      message = {
+        type: 'terminal_out',
+        payload: {
+          sessionId: ev.sessionId,
+          conversationId: ev.conversationId,
+          stream: ev.stream,
+          data: ev.data,
+        },
+        timestamp: Date.now(),
+      };
+    } else {
+      message = {
+        type: 'terminal_exit',
+        payload: {
+          sessionId: ev.sessionId,
+          conversationId: ev.conversationId,
+          code: ev.code,
+          signal: ev.signal ?? null,
+        },
+        timestamp: Date.now(),
+      };
+    }
+    this.wsServer.broadcast(message);
+  }
+
+  /**
+   * Resolve the project_dir for a conversation. Returns null if the conversation
+   * doesn't exist or hasn't been bound to a folder yet.
+   */
+  private resolveProjectDir(conversationId: string): string | null {
+    const conv = getConversation(conversationId);
+    if (!conv) return null;
+    const meta = (conv.metadata ?? {}) as Record<string, unknown>;
+    const dir = typeof meta.project_dir === 'string' ? meta.project_dir.trim() : '';
+    return dir || null;
+  }
+
+  private handleTerminalStart(msg: WSMessage): WSMessage | void {
+    const p = (msg.payload ?? {}) as {
+      conversationId?: string;
+      command?: string;
+      cwd?: string;
+      sessionId?: string;
+      env?: Record<string, string>;
+    };
+    if (!p.conversationId || typeof p.conversationId !== 'string') {
+      return { type: 'terminal_error', payload: { message: 'conversationId is required' }, id: msg.id, timestamp: Date.now() };
+    }
+    if (!p.command || typeof p.command !== 'string') {
+      return { type: 'terminal_error', payload: { message: 'command is required' }, id: msg.id, timestamp: Date.now() };
+    }
+    // cwd defaults to the conversation's bound project_dir.
+    const projectDir = this.resolveProjectDir(p.conversationId);
+    const cwd = p.cwd ?? projectDir;
+    if (!cwd) {
+      return {
+        type: 'terminal_error',
+        payload: { message: 'Conversation has no project directory bound. Set project_dir first.' },
+        id: msg.id,
+        timestamp: Date.now(),
+      };
+    }
+    try {
+      const session = this.terminalService.start({
+        conversationId: p.conversationId,
+        command: p.command,
+        cwd,
+        sessionId: p.sessionId,
+        env: p.env,
+      });
+      // Direct ack to the originating client — broadcast also fires via listener.
+      return {
+        type: 'terminal_started',
+        payload: { session },
+        id: msg.id,
+        timestamp: Date.now(),
+      };
+    } catch (err) {
+      return {
+        type: 'terminal_error',
+        payload: { message: err instanceof Error ? err.message : String(err) },
+        id: msg.id,
+        timestamp: Date.now(),
+      };
+    }
+  }
+
+  private handleTerminalInput(msg: WSMessage): WSMessage | void {
+    const p = (msg.payload ?? {}) as { sessionId?: string; data?: string };
+    if (!p.sessionId || typeof p.data !== 'string') {
+      return { type: 'terminal_error', payload: { message: 'sessionId and data are required' }, id: msg.id, timestamp: Date.now() };
+    }
+    const ok = this.terminalService.input(p.sessionId, p.data);
+    if (!ok) {
+      return { type: 'terminal_error', payload: { message: `No live session '${p.sessionId}'` }, id: msg.id, timestamp: Date.now() };
+    }
+    return undefined;
+  }
+
+  private handleTerminalStop(msg: WSMessage): WSMessage | void {
+    const p = (msg.payload ?? {}) as { sessionId?: string; signal?: 'SIGTERM' | 'SIGKILL' };
+    if (!p.sessionId) {
+      return { type: 'terminal_error', payload: { message: 'sessionId is required' }, id: msg.id, timestamp: Date.now() };
+    }
+    const ok = this.terminalService.stop(p.sessionId, p.signal ?? 'SIGTERM');
+    if (!ok) {
+      return { type: 'terminal_error', payload: { message: `No live session '${p.sessionId}'` }, id: msg.id, timestamp: Date.now() };
+    }
+    return undefined;
+  }
+
+  /**
    * Handle chat messages — stream response via StreamRelay.
    * Auto-creates a task for non-trivial messages so the task board tracks agent work.
    */
   private async handleChat(msg: WSMessage, ws?: ServerWebSocket<unknown>): Promise<WSMessage | void> {
-    const payload = msg.payload as { text?: string; channel?: string; projectId?: string };
+    const payload = msg.payload as { text?: string; channel?: string; projectId?: string; conversationId?: string };
     const text = payload?.text;
     const projectId = payload?.projectId ?? null;
 
@@ -540,6 +683,19 @@ export class WebSocketService implements Service {
 
     const channel = payload.channel ?? 'websocket';
     const requestId = msg.id ?? crypto.randomUUID();
+
+    // Resolve the conversation up-front so we can read its bound project_dir
+    // and inject it into the system prompt + tool defaults. The DB lookup is
+    // cheap and avoids re-reading the row twice.
+    const conversationIdFromPayload = payload?.conversationId;
+    const conversationProjectDir = (() => {
+      if (!conversationIdFromPayload) return null;
+      const conv = getConversation(conversationIdFromPayload);
+      if (!conv) return null;
+      const meta = (conv.metadata ?? {}) as Record<string, unknown>;
+      const dir = typeof meta.project_dir === 'string' ? meta.project_dir.trim() : '';
+      return dir || null;
+    })();
 
     // Build site builder system prompt context (injected into system prompt, not user message)
     let siteContext: string | undefined;
@@ -590,6 +746,38 @@ If the user wants to create a new project, tell them to use the Site Builder pag
       } catch { /* ignore — site builder may not be fully started */ }
     }
 
+    // Workspace context: a chat can be bound to a folder on disk. When that
+    // is the case, tell the agent so it stops asking "what should I work on"
+    // and routes file ops + commands into that folder.
+    if (conversationProjectDir) {
+      const workspaceContext = `# Workspace (CRITICAL — read carefully)
+
+This chat is bound to a real folder on the user's machine: **${conversationProjectDir}**
+Your built-in tools (\`write_file\`, \`read_file\`, \`run_command\`, \`search_code\`, \`git_*\`, etc.) have their default working directory set to this folder for this turn. Relative paths resolve inside it.
+
+## When the user asks you to create, modify, or place files:
+**You must actually invoke \`write_file\`** for each file — once per file, with the complete contents in the \`content\` argument. A text/markdown description of what you "would" create is NOT a file. If the user gets no file on disk, you have failed the task.
+
+### Hard rules
+1. **No code-block-only responses** when the ask is "create/place/generate files." Every script, config, or asset you describe must be created with a \`write_file\` call in the SAME turn.
+2. **One tool call per file.** Do not batch multiple files into a single \`write_file\`. Do not skip files because "the pattern is obvious."
+3. **Use relative paths** under the bound folder (e.g. \`Assets/Scripts/SnakeController.cs\`, not an absolute path). The cwd is already set.
+4. **Never pretend.** Do not say "I've created…" unless the tool actually ran successfully. If \`write_file\` returns an error, fix the path and retry; don't paper over it with prose.
+5. **After writing, verify** with \`list_directory\` or \`read_file\` if the user's request is non-trivial (3+ files). Report a short list of files actually written.
+6. **Narrate briefly** between tool calls ("Writing SnakeController.cs…", "Done — adding Food.cs next.") but keep the narration to a single short sentence. The code goes in the tool call, not the chat.
+
+## Shell commands
+Use \`run_command\` for any build / test / install / git step. It runs inside ${conversationProjectDir}. Don't show the user a command and tell them to run it themselves — run it.
+
+## Examples of what NOT to do
+- ❌ "Here's the SnakeController.cs script: \`\`\`csharp ... \`\`\`" (no write_file call) — the file never lands on disk.
+- ❌ "I'll create the three scripts now." (no tool calls that turn) — nothing happens.
+- ✅ Call \`write_file({path: "Assets/Scripts/SnakeController.cs", content: "..."})\`, then \`write_file({path: "Assets/Scripts/Food.cs", content: "..."})\`, etc.
+
+Stay inside ${conversationProjectDir} unless the user explicitly tells you to leave it.`;
+      siteContext = siteContext ? `${siteContext}\n\n${workspaceContext}` : workspaceContext;
+    }
+
     // Auto-create a task for non-trivial messages
     const isTrivial = text.trim().length < 10;
     let taskCommitment: Commitment | null = null;
@@ -612,18 +800,25 @@ If the user wants to create a new project, tell them to use the Site Builder pag
 
     // Persist user message
     try {
-      const conversation = getOrCreateConversation(channel);
+      const conversation = conversationIdFromPayload
+        ? { id: conversationIdFromPayload }
+        : getOrCreateConversation(channel);
+
       recordUserProfileTurn(text);
       addMessage(conversation.id, { role: 'user', content: text });
 
-      // Set default cwd for general tools (run_command, read_file, etc.)
-      // so they operate in the project directory during site builder conversations
+      // Set default cwd for general tools (run_command, read_file, etc.).
+      // Site builder project takes precedence (it's an explicit user choice on
+      // the Site Builder page). Otherwise fall back to the conversation's
+      // bound project_dir so workspace chats operate inside their folder.
       if (projectId && this.siteBuilderService) {
         const projectPath = this.siteBuilderService.projectManager.getProjectPath(projectId);
         setDefaultCwd(projectPath);
+      } else if (conversationProjectDir) {
+        setDefaultCwd(conversationProjectDir);
       }
 
-      const { stream, onComplete } = this.agentService.streamMessage(text, channel, siteContext);
+      const { stream, onComplete } = this.agentService.streamMessage(text, channel, siteContext, conversation.id);
 
       // Set up streaming TTS: speak sentences as they arrive
       const ttsActive = !!(this.ttsProvider && ws);
@@ -819,26 +1014,31 @@ If the user wants to create a new project, tell them to use the Site Builder pag
       const transcript = await this.sttProvider.transcribe(audioBuffer);
       if (!transcript.trim()) return;
 
-      console.log('[WSService] Voice transcript:', transcript);
-
-      // Echo transcript back so the UI shows it as a user message
-      this.wsServer.sendToClient(ws, {
+      // Send the transcribed text to all clients
+      this.wsServer.broadcast({
         type: 'chat',
         payload: { text: transcript, source: 'voice_transcript' },
         id: session.requestId,
         timestamp: Date.now(),
       });
 
-      // Reuse existing chat flow
+      // We explicitly extract conversationId from the active voice session payload!
+      // But voice session doesn't have a payload? We could support it. For now, default to 'voice'.
+      const voiceChannel = 'voice';
+      const conversationIdFromPayload = (session as any)?.conversationId;
+      const conversation = conversationIdFromPayload
+        ? { id: conversationIdFromPayload }
+        : getOrCreateConversation(voiceChannel);
+
       await this.handleChat({
         type: 'chat',
-        payload: { text: transcript },
+        payload: { text: transcript, channel: voiceChannel, conversationId: conversation.id },
         id: session.requestId,
         timestamp: Date.now(),
       }, ws);
     } catch (err) {
       console.error('[WSService] STT error:', err);
-      const message = err instanceof Error ? err.message : 'Voice transcription failed';
+      const message = 'Local Whisper STT: ' + (err instanceof Error ? err.message : 'Voice transcription failed');
       this.wsServer.sendToClient(ws, {
         type: 'error',
         payload: { message },

@@ -29,20 +29,24 @@ const SETTING_PRIMARY = 'llm.primary';
 const SETTING_FALLBACK = 'llm.fallback';
 const SETTING_ANTHROPIC_MODEL = 'llm.anthropic.model';
 const SETTING_OPENAI_MODEL = 'llm.openai.model';
+const SETTING_OPENAI_BASE_URL = 'llm.openai.base_url';
 const SETTING_GROQ_MODEL = 'llm.groq.model';
 const SETTING_GEMINI_MODEL = 'llm.gemini.model';
 const SETTING_OLLAMA_MODEL = 'llm.ollama.model';
 const SETTING_OLLAMA_BASE_URL = 'llm.ollama.base_url';
+const SETTING_LMSTUDIO_MODEL = 'llm.lmstudio.model';
+const SETTING_LMSTUDIO_BASE_URL = 'llm.lmstudio.base_url';
 const SETTING_OPENROUTER_MODEL = 'llm.openrouter.model';
 
 export type LLMSettingsResponse = {
   primary: string;
   fallback: string[];
   anthropic: { model: string; has_api_key: boolean } | null;
-  openai: { model: string; has_api_key: boolean } | null;
+  openai: { model: string; base_url: string; has_api_key: boolean } | null;
   groq: { model: string; has_api_key: boolean } | null;
   gemini: { model: string; has_api_key: boolean } | null;
   ollama: { base_url: string; model: string } | null;
+  lmstudio: { base_url: string; model: string } | null;
   openrouter: { model: string; has_api_key: boolean } | null;
 };
 
@@ -57,10 +61,13 @@ export function getLLMSettings(config: JarvisConfig): LLMSettingsResponse {
 
   const anthropicModel = getSetting(SETTING_ANTHROPIC_MODEL) ?? config.llm.anthropic?.model ?? 'claude-sonnet-4-6';
   const openaiModel = getSetting(SETTING_OPENAI_MODEL) ?? config.llm.openai?.model ?? 'gpt-5.4';
+  const openaiBaseUrl = getSetting(SETTING_OPENAI_BASE_URL) ?? config.llm.openai?.base_url ?? '';
   const groqModel = getSetting(SETTING_GROQ_MODEL) ?? config.llm.groq?.model ?? 'llama-3.3-70b-versatile';
   const geminiModel = getSetting(SETTING_GEMINI_MODEL) ?? config.llm.gemini?.model ?? 'gemini-3-flash-preview';
   const ollamaModel = getSetting(SETTING_OLLAMA_MODEL) ?? config.llm.ollama?.model ?? 'llama3';
   const ollamaBaseUrl = getSetting(SETTING_OLLAMA_BASE_URL) ?? config.llm.ollama?.base_url ?? 'http://localhost:11434';
+  const lmstudioModel = getSetting(SETTING_LMSTUDIO_MODEL) ?? config.llm.lmstudio?.model ?? 'models/lm-studio';
+  const lmstudioBaseUrl = getSetting(SETTING_LMSTUDIO_BASE_URL) ?? config.llm.lmstudio?.base_url ?? 'http://localhost:1234/v1';
 
   const openrouterModel = getSetting(SETTING_OPENROUTER_MODEL) ?? config.llm.openrouter?.model ?? 'anthropic/claude-sonnet-4';
 
@@ -74,10 +81,11 @@ export function getLLMSettings(config: JarvisConfig): LLMSettingsResponse {
     primary,
     fallback,
     anthropic: { model: anthropicModel, has_api_key: hasAnthropicKey },
-    openai: { model: openaiModel, has_api_key: hasOpenaiKey },
+    openai: { model: openaiModel, base_url: openaiBaseUrl, has_api_key: hasOpenaiKey },
     groq: { model: groqModel, has_api_key: hasGroqKey },
     gemini: { model: geminiModel, has_api_key: hasGeminiKey },
     ollama: { base_url: ollamaBaseUrl, model: ollamaModel },
+    lmstudio: { base_url: lmstudioBaseUrl, model: lmstudioModel },
     openrouter: { model: openrouterModel, has_api_key: hasOpenrouterKey },
   };
 }
@@ -91,10 +99,11 @@ export function saveLLMSettings(
     primary?: string;
     fallback?: string[];
     anthropic?: { api_key?: string; model?: string };
-    openai?: { api_key?: string; model?: string };
+    openai?: { api_key?: string; model?: string; base_url?: string };
     groq?: { api_key?: string; model?: string };
     gemini?: { api_key?: string; model?: string };
     ollama?: { base_url?: string; model?: string };
+    lmstudio?: { base_url?: string; model?: string };
     openrouter?: { api_key?: string; model?: string };
   },
 ): void {
@@ -128,12 +137,16 @@ export function saveLLMSettings(
     if (body.openai.model) {
       setSetting(SETTING_OPENAI_MODEL, body.openai.model);
     }
+    if (body.openai.base_url) {
+      setSetting(SETTING_OPENAI_BASE_URL, body.openai.base_url);
+    }
     if (body.openai.api_key) {
       setSecret(KEY_OPENAI, body.openai.api_key);
     }
     config.llm.openai = {
       ...config.llm.openai,
       model: body.openai.model ?? config.llm.openai?.model,
+      base_url: body.openai.base_url ?? config.llm.openai?.base_url,
       api_key: body.openai.api_key ?? getOpenAIApiKey(config) ?? '',
     };
   }
@@ -180,6 +193,21 @@ export function saveLLMSettings(
       ...config.llm.ollama,
       model: body.ollama.model ?? config.llm.ollama?.model,
       base_url: body.ollama.base_url ?? config.llm.ollama?.base_url,
+    };
+  }
+
+  // LM Studio
+  if (body.lmstudio) {
+    if (body.lmstudio.model) {
+      setSetting(SETTING_LMSTUDIO_MODEL, body.lmstudio.model);
+    }
+    if (body.lmstudio.base_url) {
+      setSetting(SETTING_LMSTUDIO_BASE_URL, body.lmstudio.base_url);
+    }
+    config.llm.lmstudio = {
+      ...config.llm.lmstudio,
+      model: body.lmstudio.model ?? config.llm.lmstudio?.model,
+      base_url: body.lmstudio.base_url ?? config.llm.lmstudio?.base_url,
     };
   }
 
@@ -261,14 +289,18 @@ export function mergeLLMSettingsIntoConfig(config: JarvisConfig): void {
 
   // OpenAI
   const dbOpenaiModel = getSetting(SETTING_OPENAI_MODEL);
+  const dbOpenaiUrl = getSetting(SETTING_OPENAI_BASE_URL);
   const keychainOpenaiKey = getSecret(KEY_OPENAI);
-  if (dbOpenaiModel || keychainOpenaiKey) {
+  if (dbOpenaiModel || dbOpenaiUrl || keychainOpenaiKey) {
     config.llm.openai = {
       ...config.llm.openai,
       api_key: (!process.env.JARVIS_OPENAI_KEY && keychainOpenaiKey)
         ? keychainOpenaiKey
         : (config.llm.openai?.api_key ?? ''),
       model: dbOpenaiModel ?? config.llm.openai?.model,
+      base_url: (!process.env.JARVIS_OPENAI_URL && dbOpenaiUrl)
+        ? dbOpenaiUrl
+        : (config.llm.openai?.base_url ?? ''),
     };
   }
 
@@ -311,6 +343,17 @@ export function mergeLLMSettingsIntoConfig(config: JarvisConfig): void {
     };
   }
 
+  // LM Studio
+  const dbLmstudioModel = getSetting(SETTING_LMSTUDIO_MODEL);
+  const dbLmstudioUrl = getSetting(SETTING_LMSTUDIO_BASE_URL);
+  if (dbLmstudioModel || dbLmstudioUrl) {
+    config.llm.lmstudio = {
+      ...config.llm.lmstudio,
+      model: dbLmstudioModel ?? config.llm.lmstudio?.model,
+      base_url: dbLmstudioUrl ?? config.llm.lmstudio?.base_url ?? 'http://localhost:1234/v1',
+    };
+  }
+
   // OpenRouter
   const dbOpenrouterModel = getSetting(SETTING_OPENROUTER_MODEL);
   const keychainOpenrouterKey = getSecret(KEY_OPENROUTER);
@@ -338,7 +381,7 @@ export function hotReloadLLMProviders(config: JarvisConfig, llmManager: LLMManag
     console.log('[LLM] Hot-reloaded Anthropic provider');
   }
   if (llm.openai?.api_key) {
-    providers.push(new OpenAIProvider(llm.openai.api_key, llm.openai.model));
+    providers.push(new OpenAIProvider(llm.openai.api_key, llm.openai.model, llm.openai.base_url));
     console.log('[LLM] Hot-reloaded OpenAI provider');
   }
   if (llm.groq?.api_key) {
@@ -356,6 +399,10 @@ export function hotReloadLLMProviders(config: JarvisConfig, llmManager: LLMManag
   if (llm.ollama) {
     providers.push(new OllamaProvider(llm.ollama.base_url, llm.ollama.model));
     console.log('[LLM] Hot-reloaded Ollama provider');
+  }
+  if (llm.lmstudio) {
+    providers.push(new OpenAIProvider('lm-studio', llm.lmstudio.model, llm.lmstudio.base_url));
+    console.log('[LLM] Hot-reloaded LM Studio provider');
   }
 
   const fallback = llm.fallback.filter(n => providers.some(p => p.name === n));
@@ -386,7 +433,11 @@ export async function testLLMProvider(
     } else if (opts.provider === 'openai') {
       const key = opts.api_key || getSecret(KEY_OPENAI) || config.llm.openai?.api_key;
       if (!key) return { ok: false, error: 'API key required' };
-      instance = new OpenAIProvider(key, opts.model ?? config.llm.openai?.model);
+      instance = new OpenAIProvider(
+        key,
+        opts.model ?? config.llm.openai?.model,
+        opts.base_url ?? config.llm.openai?.base_url
+      );
     } else if (opts.provider === 'groq') {
       const key = opts.api_key || getSecret(KEY_GROQ) || config.llm.groq?.api_key;
       if (!key) return { ok: false, error: 'API key required' };
@@ -403,6 +454,12 @@ export async function testLLMProvider(
       instance = new OllamaProvider(
         opts.base_url ?? config.llm.ollama?.base_url,
         opts.model ?? config.llm.ollama?.model,
+      );
+    } else if (opts.provider === 'lmstudio') {
+      instance = new OpenAIProvider(
+        'lm-studio',
+        opts.model ?? config.llm.lmstudio?.model,
+        opts.base_url ?? config.llm.lmstudio?.base_url
       );
     } else {
       return { ok: false, error: `Unknown provider: ${opts.provider}` };

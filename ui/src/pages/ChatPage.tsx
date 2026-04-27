@@ -1,18 +1,47 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import type { ChatMessage } from "../hooks/useWebSocket";
 import type { UseVoiceReturn } from "../hooks/useVoice";
 import { MessageList } from "../components/chat/MessageList";
 import { ChatInput } from "../components/chat/ChatInput";
 import "../styles/chat.css";
 
+type ConversationPreview = {
+  id: string;
+  channel: string | null;
+  started_at: number;
+  last_message_at: number;
+  message_count: number;
+};
+
 type ChatPageProps = {
   messages: ChatMessage[];
   isConnected: boolean;
   sendMessage: (text: string) => void;
   voice?: UseVoiceReturn;
+  activeConversationId?: string | null;
+  switchConversation?: (id: string | null) => void;
 };
 
-export default function ChatPage({ messages, isConnected, sendMessage, voice }: ChatPageProps) {
+export default function ChatPage({ messages, isConnected, sendMessage, voice, activeConversationId, switchConversation }: ChatPageProps) {
+  const [conversations, setConversations] = useState<ConversationPreview[]>([]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const fetchConversations = async () => {
+    try {
+      const res = await fetch("/api/vault/conversations");
+      if (res.ok) {
+        const data = await res.json();
+        setConversations(Array.isArray(data) ? data : (data.conversations || []));
+      }
+    } catch (e) {
+      console.warn("Failed to fetch conversations", e);
+    }
+  };
+
+  useEffect(() => {
+    fetchConversations();
+  }, [messages.length, activeConversationId]); // Refresh list occasionally
+
   const voiceStatus = voice
     ? voice.voiceState === "speaking" || voice.ttsAudioPlaying
       ? "JARVIS is speaking..."
@@ -24,7 +53,90 @@ export default function ChatPage({ messages, isConnected, sendMessage, voice }: 
     : null;
 
   return (
-    <div className="chat-page">
+    <div className="chat-page" style={{ flexDirection: "row", position: "relative" }}>
+      {/* Sidebar for Conversations */}
+      <div 
+        style={{ 
+          width: sidebarOpen ? "260px" : "0px", 
+          transition: "width 0.3s ease", 
+          overflow: "hidden", 
+          borderRight: sidebarOpen ? "1px solid rgba(255,255,255,0.05)" : "none",
+          background: "rgba(0,0,0,0.3)",
+          display: "flex",
+          flexDirection: "column",
+          flexShrink: 0
+        }}
+      >
+        <div style={{ padding: "16px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+          <span style={{ fontSize: "14px", fontWeight: 600, color: "rgba(255,255,255,0.8)" }}>Chat History</span>
+          <button 
+            onClick={() => switchConversation?.(null)}
+            style={{ 
+              background: "rgba(255,255,255,0.1)", 
+              border: "none", 
+              borderRadius: "4px", 
+              padding: "4px 8px", 
+              color: "#fff",
+              cursor: "pointer",
+              fontSize: "12px"
+            }}
+          >
+            + New
+          </button>
+        </div>
+        <div style={{ flex: 1, overflowY: "auto", padding: "8px" }}>
+          {conversations.map(conv => {
+            const isActive = conv.id === activeConversationId;
+            const dateStr = new Date(conv.last_message_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+            return (
+              <div 
+                key={conv.id} 
+                onClick={() => switchConversation?.(conv.id)}
+                style={{
+                  padding: "10px 12px",
+                  marginBottom: "4px",
+                  borderRadius: "8px",
+                  background: isActive ? "rgba(255,255,255,0.1)" : "transparent",
+                  cursor: "pointer",
+                  transition: "background 0.2s ease"
+                }}
+              >
+                <div style={{ fontSize: "13px", color: isActive ? "#fff" : "rgba(255,255,255,0.6)", marginBottom: "4px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  Session #{conv.id.substring(0, 6)}
+                </div>
+                <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.4)", display: "flex", justifyContent: "space-between" }}>
+                  <span>{dateStr}</span>
+                  <span>{conv.message_count} msgs</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      
+      {/* Toggle Sidebar Button */}
+      <button 
+        onClick={() => setSidebarOpen(!sidebarOpen)}
+        style={{
+          position: "absolute",
+          top: "16px",
+          left: sidebarOpen ? "270px" : "16px",
+          zIndex: 10,
+          background: "rgba(255,255,255,0.1)",
+          border: "1px solid rgba(255,255,255,0.1)",
+          color: "#fff",
+          borderRadius: "4px",
+          padding: "4px 8px",
+          cursor: "pointer",
+          transition: "left 0.3s ease",
+          fontSize: "12px"
+        }}
+      >
+        {sidebarOpen ? "◀" : "▶"}
+      </button>
+
+      {/* Main Chat Area */}
+      <div style={{ flex: 1, position: "relative", display: "flex", flexDirection: "column", minWidth: 0, height: "100%" }}>
       {/* Atmosphere — Three-layer living background */}
       <div className="chat-atmos">
         {/* Layer 1: Aurora gradients */}
@@ -91,6 +203,7 @@ export default function ChatPage({ messages, isConnected, sendMessage, voice }: 
           cancelTTS: voice.cancelTTS,
         } : undefined}
       />
+    </div>
     </div>
   );
 }

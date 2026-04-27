@@ -32,10 +32,13 @@ export type STTConfig = {
 
 export type TTSConfig = {
   enabled: boolean;
-  provider?: 'edge' | 'elevenlabs';  // default: 'edge'
+  provider?: 'edge' | 'elevenlabs' | 'local';  // default: 'edge'
   voice?: string;       // e.g. 'en-US-AriaNeural' (edge)
   rate?: string;        // e.g. '+0%', '+10%' (edge)
   volume?: string;      // e.g. '+0%' (edge)
+  local?: {
+    endpoint: string;
+  };
   elevenlabs?: {
     api_key: string;
     voice_id?: string;
@@ -93,6 +96,13 @@ export type AuthorityConfig = {
   governed_categories: string[];       // ActionCategory[]
   overrides: PerActionOverride[];
   context_rules: ContextRule[];
+  /**
+   * Per-role authority level overrides.
+   * Key: role id (matches `id:` in the role YAML, e.g. "unreal-expert").
+   * Value: integer 1-10. Applied at role load time and clamped to that range.
+   * Lets the user tune expert privileges from config.yaml without editing every YAML.
+   */
+  role_levels?: Record<string, number>;
   learning: {
     enabled: boolean;
     suggest_threshold: number;
@@ -148,11 +158,12 @@ export type JarvisConfig = {
     primary: string;  // provider name
     fallback: string[];
     anthropic?: { api_key: string; model?: string };
-    openai?: { api_key: string; model?: string };
+    openai?: { api_key: string; model?: string; base_url?: string };
     groq?: { api_key: string; model?: string };
     gemini?: { api_key: string; model?: string };
     ollama?: { base_url?: string; model?: string };
-    openrouter?: { api_key: string; model?: string };
+    lmstudio?: { base_url?: string; model?: string };
+    openrouter?: { api_key?: string; model?: string };
   };
   personality: {
     core_traits: string[];
@@ -168,6 +179,14 @@ export type JarvisConfig = {
     auto_commit: boolean;
     max_concurrent_servers: number;
   };
+  /** Antigravity-style plan-then-execute engineering mode. */
+  autonomous_mode?: {
+    enabled: boolean;
+    projects_dir: string;
+    whitelist_dirs?: string[];
+    max_steps_per_plan?: number;
+    auto_approve_plans?: boolean;
+  };
   authority: AuthorityConfig;
   heartbeat: HeartbeatConfig;
   active_role: string;  // role file name
@@ -179,8 +198,8 @@ export const DEFAULT_CONFIG: JarvisConfig = {
   },
   daemon: {
     port: 3142,
-    data_dir: '~/.jarvis',
-    db_path: '~/.jarvis/jarvis.db',
+    data_dir: '.jarvis',
+    db_path: 'jarvis.db',
   },
   channels: {
     telegram: { enabled: false, bot_token: '', allowed_users: [] },
@@ -243,6 +262,10 @@ export const DEFAULT_CONFIG: JarvisConfig = {
       base_url: 'http://localhost:11434',
       model: 'llama3',
     },
+    lmstudio: {
+      base_url: 'http://localhost:1234/v1',
+      model: 'models/lm-studio',
+    },
     openrouter: {
       api_key: '',
       model: 'anthropic/claude-sonnet-4',
@@ -265,6 +288,13 @@ export const DEFAULT_CONFIG: JarvisConfig = {
     port_range_end: 4999,
     auto_commit: true,
     max_concurrent_servers: 3,
+  },
+  autonomous_mode: {
+    enabled: true,
+    projects_dir: '~/.jarvis/projects',
+    whitelist_dirs: ['~/.jarvis/projects'],
+    max_steps_per_plan: 20,
+    auto_approve_plans: true,
   },
   authority: {
     default_level: 3,

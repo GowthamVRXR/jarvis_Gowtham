@@ -48,6 +48,22 @@ export function ServicePanel() {
     }
   };
 
+  const installService = async () => {
+    setMessage(null);
+    try {
+      await api("/api/system/autostart", {
+        method: "POST",
+      });
+      setMessage({ text: "JARVIS 24/7 service installed successfully.", type: "success" });
+      await refetch();
+    } catch (err) {
+      setMessage({
+        text: err instanceof Error ? err.message : "Failed to install service.",
+        type: "error",
+      });
+    }
+  };
+
   if (loading) {
     return <div style={cardStyle}><span style={mutedTextStyle}>Loading service controls...</span></div>;
   }
@@ -114,6 +130,21 @@ export function ServicePanel() {
       )}
 
       <div style={actionsStyle}>
+        {!data.installed && data.keepalive_supported && (
+          <button
+            type="button"
+            onClick={installService}
+            style={{
+              ...buttonStyle,
+              borderColor: "rgba(52, 211, 153, 0.4)",
+              background: "rgba(52, 211, 153, 0.12)",
+              color: "var(--j-success)",
+              cursor: "pointer",
+            }}
+          >
+            Install 24/7 Service
+          </button>
+        )}
         <button
           type="button"
           onClick={restartService}

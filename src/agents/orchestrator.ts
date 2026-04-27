@@ -12,6 +12,14 @@ import type { ApprovalManager, ApprovalRequest } from '../authority/approval.ts'
 import type { AuditTrail } from '../authority/audit.ts';
 import type { EmergencyController } from '../authority/emergency.ts';
 import { getActionForTool } from '../authority/tool-action-map.ts';
+import { getPlan } from '../actions/tools/project-tools.ts';
+
+export type PlanStepEvent =
+  | { kind: 'step_start';  stepId: number; stepTitle: string; tool: string }
+  | { kind: 'step_done';   stepId: number; stepTitle: string; tool: string; output: string }
+  | { kind: 'step_error';  stepId: number; stepTitle: string; tool: string; error: string }
+  | { kind: 'plan_done';   handle: string; totalSteps: number }
+  | { kind: 'plan_error';  handle: string; message: string };
 
 const MAX_TOOL_ITERATIONS = 200;
 const MAX_TOOL_RESULT_CHARS = 6000; // Cap individual tool results to control context size
@@ -204,14 +212,32 @@ export class AgentOrchestrator {
    * Process a user message through the primary agent (non-streaming).
    * Includes the tool execution loop: LLM → tool_calls → execute → re-call → repeat.
    */
-  async processMessage(systemPrompt: string, message: string): Promise<string> {
+  async processMessage(systemPrompt: string, message: string, conversationId?: string): Promise<string> {
     const primary = this.getPrimary();
     if (!primary) {
       throw new Error('No primary agent exists. Create one first.');
     }
 
-    // Add user message to persistent history
-    primary.addMessage('user', message);
+    // Attempt to load conversation history if `conversationId` is provided
+    let previousMessages: LLMMessage[] = [];
+    if (conversationId) {
+      try {
+        const { getMessages } = require('../vault/conversations.ts');
+        const dbMessages = getMessages(conversationId, { limit: 50 });
+        previousMessages = dbMessages.map((m: any) => ({
+          role: m.role,
+          content: m.content,
+          tool_calls: m.tool_calls, // if any
+        }));
+      } catch (err) {
+        console.error('[Orchestrator] Error loading DB messages:', err);
+        previousMessages = primary.getMessages();
+      }
+    } else {
+      previousMessages = primary.getMessages();
+      // Add user message to persistent history ONLY if not saving to DB remotely
+      primary.addMessage('user', message);
+    }
 
     // If no LLM manager, return placeholder
     if (!this.llmManager) {
@@ -223,7 +249,8 @@ export class AgentOrchestrator {
     // Build local messages array for this turn (system + history)
     const messages: LLMMessage[] = [
       { role: 'system', content: systemPrompt },
-      ...primary.getMessages(),
+      ...previousMessages,
+      ...(conversationId ? [{ role: 'user' as const, content: message }] : []),
     ];
 
     const tools = this.getLLMTools();
@@ -258,6 +285,11 @@ export class AgentOrchestrator {
             if (docMarker) {
               finalText += '\n' + docMarker[0] + '\n';
             }
+            // Plan markers (Antigravity-style plan-then-execute) also surface to the UI
+            const planMarker = result.match(/<!-- jarvis:plan handle="[^"]+" steps="\d+" auto="[01]" data="[^"]+" -->/);
+            if (planMarker) {
+              finalText += '\n' + planMarker[0] + '\n';
+            }
           }
         }
 
@@ -276,8 +308,10 @@ export class AgentOrchestrator {
       break;
     }
 
-    // Add final response to persistent history
-    primary.addMessage('assistant', finalText);
+    // Add final response to local memory only if no DB is managing it
+    if (!conversationId) {
+      primary.addMessage('assistant', finalText);
+    }
     return finalText;
   }
 
@@ -286,14 +320,31 @@ export class AgentOrchestrator {
    * Yields text/tool_call events through all iterations.
    * Only emits 'done' when the final response is complete.
    */
-  async *streamMessage(systemPrompt: string, message: string): AsyncIterable<LLMStreamEvent> {
+  async *streamMessage(systemPrompt: string, message: string, conversationId?: string): AsyncIterable<LLMStreamEvent> {
     const primary = this.getPrimary();
     if (!primary) {
       throw new Error('No primary agent exists. Create one first.');
     }
 
-    // Add user message to persistent history
-    primary.addMessage('user', message);
+    // Load history
+    let previousMessages: LLMMessage[] = [];
+    if (conversationId) {
+      try {
+        const { getMessages } = require('../vault/conversations.ts');
+        const dbMessages = getMessages(conversationId, { limit: 50 });
+        previousMessages = dbMessages.map((m: any) => ({
+          role: m.role,
+          content: m.content,
+          tool_calls: m.tool_calls,
+        }));
+      } catch (err) {
+        console.error('[Orchestrator] Error loading DB messages:', err);
+        previousMessages = primary.getMessages();
+      }
+    } else {
+      previousMessages = primary.getMessages();
+      primary.addMessage('user', message);
+    }
 
     // If no LLM manager, yield placeholder
     if (!this.llmManager) {
@@ -316,7 +367,8 @@ export class AgentOrchestrator {
     // Build local messages array for this turn
     const messages: LLMMessage[] = [
       { role: 'system', content: systemPrompt },
-      ...primary.getMessages(),
+      ...previousMessages,
+      ...(conversationId ? [{ role: 'user' as const, content: message }] : []),
     ];
 
     const tools = this.getLLMTools();
@@ -383,8 +435,10 @@ export class AgentOrchestrator {
             finish_reason: wasLength ? 'length' : 'stop',
           },
         };
-        // Add final response to persistent history (only user-facing text)
-        primary.addMessage('assistant', finalText);
+        // Add final response to persistent history ONLY if not DB managed
+        if (!conversationId) {
+          primary.addMessage('assistant', finalText);
+        }
         return;
       }
 
@@ -415,6 +469,11 @@ export class AgentOrchestrator {
           if (docMarker) {
             yield { type: 'text' as const, text: '\n' + docMarker[0] + '\n' };
           }
+          // Plan markers (Antigravity-style plan-then-execute)
+          const planMarker = result.match(/<!-- jarvis:plan handle="[^"]+" steps="\d+" auto="[01]" data="[^"]+" -->/);
+          if (planMarker) {
+            yield { type: 'text' as const, text: '\n' + planMarker[0] + '\n' };
+          }
         }
       }
 
@@ -433,7 +492,9 @@ export class AgentOrchestrator {
         finish_reason: 'stop',
       },
     };
-    primary.addMessage('assistant', finalText);
+    if (!conversationId) {
+      primary.addMessage('assistant', finalText);
+    }
   }
 
   /**
@@ -579,6 +640,63 @@ export class AgentOrchestrator {
     } catch (err) {
       return `Error executing ${toolCall.name}: ${err instanceof Error ? err.message : String(err)}`;
     }
+  }
+
+  /**
+   * Deterministic plan executor.
+   *
+   * Runs every step of a stored plan **in strict order**, yielding a
+   * PlanStepEvent for each state transition so callers (API route, WebSocket,
+   * etc.) can stream live progress to the UI.
+   *
+   * Guarantees:
+   *  - Steps never run out of order (no LLM skipping ahead).
+   *  - An error on any step halts execution and yields `step_error`.
+   *  - All tool results go through the same authority gate as regular tool
+   *    calls, so autonomy rules are respected even in plan-execution mode.
+   */
+  async *executePlan(handle: string): AsyncIterable<PlanStepEvent> {
+    const plan = getPlan(handle);
+    if (!plan) {
+      yield { kind: 'plan_error', handle, message: `No plan found with handle "${handle}".` };
+      return;
+    }
+
+    console.log(`[Orchestrator] executePlan "${handle}" — ${plan.steps.length} steps`);
+
+    for (const step of plan.steps) {
+      yield { kind: 'step_start', stepId: step.id, stepTitle: step.title, tool: step.tool };
+
+      try {
+        const toolCall: LLMToolCall = {
+          id: `plan-${handle}-step-${step.id}`,
+          name: step.tool,
+          arguments: step.arguments as Record<string, unknown>,
+        };
+
+        const rawResult = await this.executeTool(toolCall);
+
+        let output: string;
+        if (typeof rawResult === 'string') {
+          // Trim oversized results so events stay lean over SSE/WS
+          output = rawResult.length > 2000
+            ? rawResult.slice(0, 2000) + `\n... (${rawResult.length - 2000} chars omitted)`
+            : rawResult;
+        } else {
+          output = `[multimodal result: ${rawResult.length} block(s)]`;
+        }
+
+        yield { kind: 'step_done', stepId: step.id, stepTitle: step.title, tool: step.tool, output };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        yield { kind: 'step_error', stepId: step.id, stepTitle: step.title, tool: step.tool, error };
+        console.error(`[Orchestrator] executePlan "${handle}" aborted at step ${step.id}: ${error}`);
+        return; // halt — do not continue to next steps after an error
+      }
+    }
+
+    yield { kind: 'plan_done', handle, totalSteps: plan.steps.length };
+    console.log(`[Orchestrator] executePlan "${handle}" complete (${plan.steps.length} steps).`);
   }
 
   /**

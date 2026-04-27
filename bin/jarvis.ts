@@ -11,10 +11,11 @@
  *   jarvis doctor                           Check environment & connectivity
  *   jarvis version                          Print version
  *   jarvis help                             Show this help
+ *   jarvis autostart [install|start|stop]   Manage background service
  */
 
 import { join } from 'node:path';
-import { readFileSync, openSync } from 'node:fs';
+import { readFileSync, openSync, existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { acquireLock, releaseLock, isLocked, getLogPath } from '../src/daemon/pid.ts';
 import { c } from '../src/cli/helpers.ts';
@@ -50,6 +51,7 @@ ${c.bold('Commands:')}
   ${c.cyan('uninstall')} Remove JARVIS and local data from this machine
   ${c.cyan('doctor')}    Check environment and connectivity
   ${c.cyan('version')}   Print version number
+  ${c.cyan('autostart')} Manage background service (install/start/stop)
   ${c.cyan('help')}      Show this help message
 
 ${c.bold('Start options:')}
@@ -77,11 +79,8 @@ ${c.bold('Examples:')}
 }
 
 function assertSupportedPlatform(): void {
-  if (process.platform !== 'win32') return;
-  console.error(c.red('Native Windows installs are not supported for the JARVIS daemon.'));
-  console.error(c.dim('Use WSL2 for the Bun install, or run JARVIS with Docker on Windows.'));
-  console.error(c.dim('The Windows sidecar is still supported separately.'));
-  process.exit(1);
+  // Now supports Windows
+  return;
 }
 
 async function cmdStart(args: string[]): Promise<void> {
@@ -452,6 +451,21 @@ switch (command) {
   case 'remove':
     await cmdUninstall();
     break;
+  case 'autostart': {
+    const { installAutostart, startAutostartService, uninstallAutostart } = await import('../src/cli/autostart.ts');
+    const sub = commandArgs[0];
+    if (sub === 'install') {
+      const ok = await installAutostart();
+      if (ok) await startAutostartService();
+    } else if (sub === 'start') {
+      await startAutostartService();
+    } else if (sub === 'stop' || sub === 'uninstall') {
+      await uninstallAutostart();
+    } else {
+      console.log('Usage: jarvis autostart [install|start|stop|uninstall]');
+    }
+    break;
+  }
   case 'version':
   case '-v':
   case '--version':

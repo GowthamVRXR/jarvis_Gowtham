@@ -198,3 +198,56 @@ export function getRoleStats(roles: Map<string, RoleDefinition>): {
     authorityDistribution,
   };
 }
+
+/**
+ * Clamp an authority level to the valid 1-10 range and return an integer.
+ * Non-finite or out-of-range values fall back to the role's own declared level.
+ */
+export function clampAuthorityLevel(level: number, fallback: number): number {
+  if (!Number.isFinite(level)) return fallback;
+  const rounded = Math.round(level);
+  if (rounded < 1) return 1;
+  if (rounded > 10) return 10;
+  return rounded;
+}
+
+/**
+ * Apply per-role authority level overrides from `authority.role_levels` config.
+ * Returns a new RoleDefinition with the overridden level, or the original role
+ * if no override exists for its id. Pure — never mutates the input.
+ *
+ * Logging: when an override actually changes the level, emits a single
+ * `[Authority]` line so the operator can see the effective level at startup.
+ */
+export function applyRoleLevelOverride(
+  role: RoleDefinition,
+  overrides?: Record<string, number>,
+): RoleDefinition {
+  if (!overrides) return role;
+  const raw = overrides[role.id];
+  if (raw === undefined || raw === null) return role;
+
+  const nextLevel = clampAuthorityLevel(Number(raw), role.authority_level);
+  if (nextLevel === role.authority_level) return role;
+
+  console.log(
+    `[Authority] Role '${role.id}' level ${role.authority_level} -> ${nextLevel} (config override)`
+  );
+  return { ...role, authority_level: nextLevel };
+}
+
+/**
+ * Apply overrides across a whole specialist map. Returns a new Map.
+ */
+export function applyRoleLevelOverridesToMap(
+  roles: Map<string, RoleDefinition>,
+  overrides?: Record<string, number>,
+): Map<string, RoleDefinition> {
+  if (!overrides || Object.keys(overrides).length === 0) return roles;
+
+  const out = new Map<string, RoleDefinition>();
+  for (const [id, role] of roles) {
+    out.set(id, applyRoleLevelOverride(role, overrides));
+  }
+  return out;
+}

@@ -85,9 +85,12 @@ export class OpenAIProvider implements LLMProvider {
   private defaultModel: string;
   private apiUrl = 'https://api.openai.com/v1/chat/completions';
 
-  constructor(apiKey: string, defaultModel = 'gpt-4o') {
+  constructor(apiKey: string, defaultModel = 'gpt-4o', baseUrl?: string) {
     this.apiKey = apiKey;
     this.defaultModel = defaultModel;
+    if (baseUrl) {
+      this.apiUrl = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl.replace(/\/$/, '')}/chat/completions`;
+    }
   }
 
   async chat(messages: LLMMessage[], options: LLMOptions = {}): Promise<LLMResponse> {

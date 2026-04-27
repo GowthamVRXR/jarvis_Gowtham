@@ -7,21 +7,74 @@ import AgentBuilderView from "../components/office/AgentBuilderView";
 import type { AgentWithLive, LiveAgentInfo } from "../components/office/CommandCenterView";
 import "../styles/agents.css";
 
-/* ── Static agent roster ── */
-const AGENT_ROSTER = [
-  { roleId: "personal-assistant",   name: "Personal Assistant",   emoji: "\u{1F916}",               authority: 5, tools: 14, avatarBg: "ag-avatar-violet", isPrimary: true },
-  { roleId: "software-engineer",    name: "Software Engineer",    emoji: "\u{1F468}\u200D\u{1F4BB}", authority: 4, tools: 8,  avatarBg: "ag-avatar-blue" },
-  { roleId: "research-analyst",     name: "Research Analyst",     emoji: "\u{1F52C}",                authority: 3, tools: 6,  avatarBg: "ag-avatar-emerald" },
-  { roleId: "content-writer",       name: "Content Writer",       emoji: "\u270D\uFE0F",             authority: 3, tools: 5,  avatarBg: "ag-avatar-violet" },
-  { roleId: "data-analyst",         name: "Data Analyst",         emoji: "\u{1F4CA}",                authority: 3, tools: 7,  avatarBg: "ag-avatar-cyan" },
-  { roleId: "system-administrator", name: "System Administrator", emoji: "\u{1F5A5}\uFE0F",          authority: 4, tools: 10, avatarBg: "ag-avatar-amber" },
-  { roleId: "legal-advisor",        name: "Legal Advisor",        emoji: "\u2696\uFE0F",             authority: 3, tools: 4,  avatarBg: "ag-avatar-rose" },
-  { roleId: "financial-analyst",    name: "Financial Analyst",    emoji: "\u{1F4B0}",                authority: 3, tools: 5,  avatarBg: "ag-avatar-emerald" },
-  { roleId: "hr-specialist",        name: "HR Specialist",        emoji: "\u{1F465}",                authority: 2, tools: 4,  avatarBg: "ag-avatar-blue" },
-  { roleId: "project-coordinator",  name: "Project Coordinator",  emoji: "\u{1F4CB}",                authority: 3, tools: 6,  avatarBg: "ag-avatar-amber" },
-  { roleId: "marketing-strategist", name: "Marketing Strategist", emoji: "\u{1F4E3}",                authority: 3, tools: 5,  avatarBg: "ag-avatar-rose" },
-  { roleId: "customer-support",     name: "Customer Support",     emoji: "\u{1F3A7}",                authority: 2, tools: 4,  avatarBg: "ag-avatar-cyan" },
+/* ── Primary agent (always pinned) ── */
+const PRIMARY_AGENT = {
+  roleId: "personal-assistant",
+  name: "Personal Assistant",
+  emoji: "\u{1F916}",
+  authority: 5,
+  tools: 14,
+  avatarBg: "ag-avatar-violet",
+  isPrimary: true as const,
+};
+
+/* ── Visual hints per specialist id ── */
+/* Unknown ids fall back to VISUAL_FALLBACK (below). Add new entries here if you
+   want a specific emoji/color; otherwise the UI picks a deterministic default. */
+const VISUAL_HINTS: Record<string, { emoji: string; avatarBg: string }> = {
+  "software-engineer":    { emoji: "\u{1F468}\u200D\u{1F4BB}", avatarBg: "ag-avatar-blue"    },
+  "research-analyst":     { emoji: "\u{1F52C}",                avatarBg: "ag-avatar-emerald" },
+  "content-writer":       { emoji: "\u270D\uFE0F",             avatarBg: "ag-avatar-violet"  },
+  "data-analyst":         { emoji: "\u{1F4CA}",                avatarBg: "ag-avatar-cyan"    },
+  "system-administrator": { emoji: "\u{1F5A5}\uFE0F",          avatarBg: "ag-avatar-amber"   },
+  "legal-advisor":        { emoji: "\u2696\uFE0F",             avatarBg: "ag-avatar-rose"    },
+  "financial-analyst":    { emoji: "\u{1F4B0}",                avatarBg: "ag-avatar-emerald" },
+  "hr-specialist":        { emoji: "\u{1F465}",                avatarBg: "ag-avatar-blue"    },
+  "project-coordinator":  { emoji: "\u{1F4CB}",                avatarBg: "ag-avatar-amber"   },
+  "marketing-strategist": { emoji: "\u{1F4E3}",                avatarBg: "ag-avatar-rose"    },
+  "customer-support":     { emoji: "\u{1F3A7}",                avatarBg: "ag-avatar-cyan"    },
+  // New experts
+  "ai-automation-expert": { emoji: "\u{1F9E9}",                avatarBg: "ag-avatar-violet"  },
+  "ai-ml-engineer":       { emoji: "\u{1F9E0}",                avatarBg: "ag-avatar-emerald" },
+  "huggingface-expert":   { emoji: "\u{1F917}",                avatarBg: "ag-avatar-amber"   },
+  "prompt-engineer":      { emoji: "\u{1F4AC}",                avatarBg: "ag-avatar-cyan"    },
+  "ai-2d-to-3d-expert":   { emoji: "\u{1F9CA}",                avatarBg: "ag-avatar-blue"    },
+  "github-expert":        { emoji: "\u{1F431}",                avatarBg: "ag-avatar-violet"  },
+  "devops-ci-expert":     { emoji: "\u2699\uFE0F",             avatarBg: "ag-avatar-amber"   },
+  "unity-expert":         { emoji: "\u{1F3AE}",                avatarBg: "ag-avatar-cyan"    },
+  "unreal-expert":        { emoji: "\u{1F3AF}",                avatarBg: "ag-avatar-rose"    },
+  "game-dev-generalist":  { emoji: "\u{1F579}\uFE0F",          avatarBg: "ag-avatar-emerald" },
+  "3d-modelling-expert":  { emoji: "\u{1F9CD}",                avatarBg: "ag-avatar-blue"    },
+  "blender-maya-expert":  { emoji: "\u{1F3A8}",                avatarBg: "ag-avatar-amber"   },
+  "texturing-expert":     { emoji: "\u{1F5BC}\uFE0F",          avatarBg: "ag-avatar-rose"    },
+  "animation-expert":     { emoji: "\u{1F3AC}",                avatarBg: "ag-avatar-violet"  },
+  "generalist-expert":    { emoji: "\u{1F527}",                avatarBg: "ag-avatar-cyan"    },
+};
+
+const AVATAR_PALETTE = [
+  "ag-avatar-violet",
+  "ag-avatar-blue",
+  "ag-avatar-emerald",
+  "ag-avatar-cyan",
+  "ag-avatar-amber",
+  "ag-avatar-rose",
 ];
+
+/** Deterministic hash → palette index, so unknown roles get stable colors. */
+function hashToIndex(s: string, mod: number): number {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  return Math.abs(h) % mod;
+}
+
+function visualFor(id: string): { emoji: string; avatarBg: string } {
+  const hit = VISUAL_HINTS[id];
+  if (hit) return hit;
+  return {
+    emoji: "\u{1F9D1}\u200D\u{1F4BC}", // generic worker
+    avatarBg: AVATAR_PALETTE[hashToIndex(id, AVATAR_PALETTE.length)]!,
+  };
+}
 
 type Props = {
   agentActivity: AgentActivityEvent[];
@@ -100,11 +153,26 @@ export default function OfficePage({ agentActivity }: Props) {
     );
   }
 
-  // Build combined agent list
-  const allAgents: AgentWithLive[] = AGENT_ROSTER.map((r) => ({
-    ...r,
-    live: getLive(r.roleId),
-  }));
+  // Build combined agent list dynamically from the specialists API.
+  // Primary PA is always pinned first; the rest come from whatever YAMLs the
+  // daemon discovered in roles/specialists/ at startup.
+  const specialistAgents: AgentWithLive[] = specialists.map((s) => {
+    const vis = visualFor(s.id);
+    return {
+      roleId: s.id,
+      name: s.name,
+      emoji: vis.emoji,
+      avatarBg: vis.avatarBg,
+      authority: s.authority_level,
+      tools: s.tools?.length ?? 0,
+      live: getLive(s.id),
+    };
+  });
+
+  const allAgents: AgentWithLive[] = [
+    { ...PRIMARY_AGENT, live: getLive(PRIMARY_AGENT.roleId) },
+    ...specialistAgents,
+  ];
 
   // Apply search filter
   const filteredAgents = search.trim()
@@ -115,9 +183,31 @@ export default function OfficePage({ agentActivity }: Props) {
 
   // Stats
   const activeCount = allAgents.filter((agent) => isAgentActive(agent)).length;
-  const totalCount = AGENT_ROSTER.length;
+  const totalCount = allAgents.length;
 
   const selectedSpecialistMeta = specialists.find((specialist) => specialist.id === selectedSpecialist) ?? null;
+
+  /**
+   * PATCH the role's authority level on the daemon, then refresh the list so
+   * pips + Auth N badge reflect the new level. Surface failures via spawnMessage.
+   */
+  const handleAuthorityChange = useCallback(async (roleId: string, newLevel: number) => {
+    try {
+      await api(`/api/agents/${encodeURIComponent(roleId)}/authority`, {
+        method: "PATCH",
+        body: JSON.stringify({ level: newLevel }),
+      });
+      // Optimistic local patch — UI reflects the new level immediately.
+      setSpecialists((prev) =>
+        prev.map((s) => (s.id === roleId ? { ...s, authority_level: newLevel } : s))
+      );
+      await fetchSpecialists();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update authority level.";
+      setSpawnMessage({ text: msg, type: "error" });
+      throw err; // let AuthorityBar know the save failed so it stays open
+    }
+  }, [fetchSpecialists]);
 
   const handleSpawn = async () => {
     setSpawning(true);
@@ -257,6 +347,7 @@ export default function OfficePage({ agentActivity }: Props) {
         <CommandCenterView
           agents={filteredAgents}
           agentActivity={agentActivity}
+          onAuthorityChange={handleAuthorityChange}
         />
       )}
       {activeTab === "orbital" && (
